@@ -196,6 +196,24 @@ final class ReconcilerTests: XCTestCase {
         XCTAssertEqual(stored, serverPayloads)
     }
 
+    func testCountsIncludeChunksReceivedBeforeARestart() async throws {
+        // 16 paths per request: level 2 (256 paths) takes 16 requests; the third node-hash
+        // request (level 2, chunk 2) expires after chunk 1's hashes arrived.
+        let configuration = ReconcilerConfiguration(maxPathsPerRequest: 16)
+        let rig = try await rig(server: sampleRecords(100), configuration: configuration)
+        await rig.source.expireNodeHashes(times: 1, afterCalls: 2)
+        let report = try await rig.reconciler.reconcile()
+        XCTAssertEqual(report.restarts, 1)
+        XCTAssertEqual(report.outcome, .converged)
+        let hashes = await rig.source.hashesReturned
+        let buckets = await rig.source.bucketsReturned
+        let entries = await rig.source.entriesReturned
+        XCTAssertEqual(report.nodeHashesReceived, hashes, "includes the hashes of the expired attempt")
+        XCTAssertGreaterThan(hashes, 16 * (1 + 16 + 16), "the expired attempt did return hashes")
+        XCTAssertEqual(report.bucketsListed, buckets)
+        XCTAssertEqual(report.entriesReceived, entries)
+    }
+
     func testTheBudgetCoversRestartsInThePayloadPhase() async throws {
         let records = sampleRecords(100)
         let configuration = ReconcilerConfiguration(maxRecordsPerRequest: 2, maxRecordsPerPass: 6)

@@ -86,7 +86,15 @@ actor ScriptedSource: ReplicaSource {
         self.server = server
     }
 
-    func expireNodeHashes(times: Int) { expiriesLeft = times }
+    func expireNodeHashes(times: Int, afterCalls: Int = 0) {
+        expiriesLeft = times
+        nodeExpiryAfterCalls = afterCalls
+    }
+    private var nodeExpiryAfterCalls = 0
+    /// Hashes and listing entries this source has returned, for checking the report's counts.
+    private(set) var hashesReturned = 0
+    private(set) var bucketsReturned = 0
+    private(set) var entriesReturned = 0
     /// Expires `times` payload requests, starting with the one after the first `afterCalls`.
     func expirePayloads(times: Int, afterCalls: Int = 1, before hook: (@Sendable () async -> Void)? = nil) {
         payloadExpiriesLeft = times
@@ -132,18 +140,23 @@ actor ScriptedSource: ReplicaSource {
     func nodeHashes(_ paths: [NodePath], in snapshot: SnapshotHandle) async throws -> [NodePath: Digest] {
         nodeHashCalls += 1
         if alwaysExpire { throw ReplicaSourceError.snapshotExpired }
-        if expiriesLeft > 0 {
+        if expiriesLeft > 0, nodeHashCalls > nodeExpiryAfterCalls {
             expiriesLeft -= 1
             throw ReplicaSourceError.snapshotExpired
         }
         let answer = try await server.nodeHashes(paths, in: snapshot)
-        return nodeRewrite?(paths.first?.level ?? 0, answer) ?? answer
+        let final = nodeRewrite?(paths.first?.level ?? 0, answer) ?? answer
+        hashesReturned += final.count
+        return final
     }
 
     func bucketEntries(_ buckets: [Int], in snapshot: SnapshotHandle) async throws -> [Int: [RecordKey: Digest]] {
         bucketCalls += 1
         let answer = try await server.bucketEntries(buckets, in: snapshot)
-        return bucketRewrite?(answer) ?? answer
+        let final = bucketRewrite?(answer) ?? answer
+        bucketsReturned += final.count
+        entriesReturned += final.values.reduce(0) { $0 + $1.count }
+        return final
     }
 
     func payloads(for keys: [RecordKey], in snapshot: SnapshotHandle) async throws -> [RecordKey: Data] {

@@ -99,6 +99,8 @@ MUTANTS = [
     (CORE + "Reconciler.swift", "report.recordsFetched > 0 || report.recordsDeleted > 0", "report.recordsFetched > 0 || report.recordsDeleted >= 0", "deleted-earlier boundary"),
     (CORE + "InMemory.swift", "        guard current.tree.root != before else { return }\n", "", "unchanged write keeps the id"),
     (UI + "ReplicaConsoleModel.swift", "guard scenario != .firstSync else { return }", "guard scenario == .firstSync else { return }", "first sync stops after one pass"),
+    (CORE + "Reconciler.swift", "                report.nodeHashesReceived = Saturating.add(report.nodeHashesReceived, answer.count)\n", "", "count hashes per chunk"),
+    (CORE + "Reconciler.swift", "            report.bucketsListed = Saturating.add(report.bucketsListed, answer.count)\n", "", "count listings per chunk"),
     (CORE + "Reconciler.swift", "let step = Swift.max(1, size)", "let step = size", "chunk size clamp"),
     (UI + "ReplicaConsoleModel.swift", "if report.recordsDeleted > 0 {", "if report.recordsDeleted >= 0 {", "deleted text"),
     (UI + "ReplicaConsoleModel.swift", "if report.restarts > 0 {", "if report.restarts >= 0 {", "restart text"),

@@ -3,7 +3,7 @@ import Foundation
 /// A reference server-side `ReplicaSource` that keeps its corpus in memory.
 ///
 /// It shows what the server has to do: keep a `MerkleTree` beside the data, treat every write
-/// batch as a new snapshot, and keep the last few snapshots so a pass that started on one can
+/// batch that changes the corpus as a new snapshot, and keep the last few snapshots so a pass that started on one can
 /// finish on it. Tests and the demo use it; a production server would back the same four calls
 /// with its database and persist snapshots rather than copy them.
 ///
@@ -35,8 +35,8 @@ public actor InMemoryReplicaSource: ReplicaSource {
         retained = [1: state]
     }
 
-    /// Applies one write batch as one new snapshot: a `Data` value upserts, `nil` deletes. A
-    /// batch that leaves the corpus unchanged (the same bytes again, or deleting an absent key)
+    /// Applies one write batch: a `Data` value upserts, `nil` deletes. A batch that changes the
+    /// corpus becomes one new snapshot; a batch that leaves the corpus unchanged (the same bytes again, or deleting an absent key)
     /// is not a new snapshot, so the id stays the same, as `SnapshotHandle.id` requires.
     public func write(_ changes: [RecordKey: Data?]) {
         let before = current.tree.root

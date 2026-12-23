@@ -313,10 +313,11 @@ public actor Reconciler {
                 guard answer.count == chunk.count, chunk.allSatisfy({ answer[$0] != nil }) else {
                     throw ReconcileError.protocolViolation(.nodeHashesDoNotMatchRequest(level: level))
                 }
+                // Counted per chunk, so hashes received before a later chunk throws still count.
+                report.nodeHashesReceived = Saturating.add(report.nodeHashesReceived, answer.count)
+                report.metadataBytes = Saturating.add(report.metadataBytes, Saturating.multiply(answer.count, Digest.byteCount))
                 received.merge(answer) { _, new in new }
             }
-            report.nodeHashesReceived = Saturating.add(report.nodeHashesReceived, received.count)
-            report.metadataBytes = Saturating.add(report.metadataBytes, Saturating.multiply(received.count, Digest.byteCount))
 
             var next: [NodePath] = []
             for parent in frontier {
@@ -359,6 +360,15 @@ public actor Reconciler {
             guard answer.count == chunk.count, chunk.allSatisfy({ answer[$0] != nil }) else {
                 throw ReconcileError.protocolViolation(.bucketListingDoesNotMatchRequest)
             }
+            // Counted per chunk as received, so listings received before a later chunk throws
+            // (or before a listing is refused) still count.
+            report.bucketsListed = Saturating.add(report.bucketsListed, answer.count)
+            for entries in answer.values {
+                report.entriesReceived = Saturating.add(report.entriesReceived, entries.count)
+                for key in entries.keys {
+                    report.metadataBytes = Saturating.add(report.metadataBytes, Saturating.add(key.utf8.count, Digest.byteCount))
+                }
+            }
             listings.merge(answer) { _, new in new }
         }
         for (bucket, entries) in listings {
@@ -369,12 +379,7 @@ public actor Reconciler {
             guard let expected = buckets[bucket], MerkleTree.bucketHash(of: entries) == expected else {
                 throw ReconcileError.protocolViolation(.bucketDoesNotMatchHash(bucket: bucket))
             }
-            report.entriesReceived = Saturating.add(report.entriesReceived, entries.count)
-            for key in entries.keys {
-                report.metadataBytes = Saturating.add(report.metadataBytes, Saturating.add(key.utf8.count, Digest.byteCount))
-            }
         }
-        report.bucketsListed = Saturating.add(report.bucketsListed, listings.count)
         return listings
     }
 
