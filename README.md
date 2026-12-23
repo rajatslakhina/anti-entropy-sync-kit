@@ -41,7 +41,7 @@ openSnapshot ─▶ root equal? ──yes──▶ .alreadyInSync (1 request)
    verify every payload's SHA-256, apply each batch atomically ─▶ .converged
 ```
 
-With the default 16-way, depth-3 tree (4,096 buckets), a pass with a handful of changes costs 1 + 3 + 1 + 1 = **6 requests**, because each level's requests are batched (`maxPathsPerRequest`, default 1,024). Requests rise when a level needs more than 1,024 paths or a pass changes more than `maxRecordsPerRequest` (default 64) records: the first sync of 4,000 records takes 73.
+With the default 16-way, depth-3 tree (4,096 buckets), a pass that downloads a handful of changed records costs 1 + 3 + 1 + 1 = **6 requests** (5 if it only deletes, since deletes download nothing), because each level's requests are batched (`maxPathsPerRequest`, default 1,024). Requests rise when a level needs more than 1,024 paths or a pass downloads more than `maxRecordsPerRequest` (default 64) records: the first sync of 4,000 records takes 73.
 
 ```swift
 import AntiEntropySync
@@ -93,7 +93,7 @@ Add it to a package:
 | `MerkleTree` | Fixed-shape tree over (key, digest) entries, used on both sides. Updates rehash one bucket and its ancestors. Domain-separated hashing: buckets are `SHA-256(0x00 ‖ length-prefixed sorted entries)`, internal nodes `SHA-256(0x01 ‖ children)`. Pinned by golden vectors computed with Python's `hashlib`. |
 | `RecordKey` | A key is its exact UTF-8 bytes. Swift's `String ==` calls "café" (one scalar) and "cafe" + combining accent equal; their bytes hash to different buckets, so here they are two different keys. |
 | `ReplicaSource` / `ReplicaStore` | The two ports: the server's four read calls against a `SnapshotHandle`, and your durable store with atomic batches. |
-| `Reconciler` | An actor that runs one pass at a time. A call that arrives during a pass joins it and gets its result (report or error), which reflects the snapshot that pass pinned. |
+| `Reconciler` | An actor that runs one pass at a time. A call that arrives during a pass joins it and gets its result (report or error), which reflects the snapshot that pass pinned; a call after the pass ends starts a new one. |
 | `ReconcileReport` | What a pass cost: requests, hashes, buckets and entries listed, records fetched and deleted, payload bytes, an estimate of metadata bytes, restarts. |
 | `ReconcileError` | `shapeMismatch`, `protocolViolation(…)` (six kinds), `integrityFailure(key)`, `snapshotChurn(restarts:)`. |
 | `InMemoryReplicaSource` / `InMemoryReplicaStore` | A reference server and store, used by the tests and the demo. Not a production server (see Honest limits). |
@@ -119,7 +119,7 @@ Add it to a package:
 
 **The tree is derived state.** The tree is never written to disk. `Reconciler.init` rebuilds it from `ReplicaStore.loadDigests()`, so a crash between a store write and a tree update cannot leave them out of step. The tree changes only after the store call returns.
 
-**Bounded downloads per pass.** `maxRecordsPerPass` caps the payloads one pass downloads, across its restarts too. It bounds payloads only: every pass, partial or not, still walks and lists the whole outstanding difference, so its requests, metadata bytes, hashing and memory grow with that difference, not with the budget. In the demo's budget scenario a partial pass spends 12.4 KB to fetch 5 records, 9.5 KB of it on the walk. A large difference is a job for a bulk snapshot, not for many small passes (in key byte order, so passes are deterministic); the pass reports `.partial(remainingUpserts:)` and the next one continues. Deletes download nothing, so the budget does not count them. `maxRecordsPerRequest` sizes each download and each store batch, deletes included; `maxPathsPerRequest` caps each hash or listing request. All three are clamped to at least 1.
+**Bounded downloads per pass.** `maxRecordsPerPass` caps the payloads one pass downloads, across its restarts too. It bounds payloads only: every pass, partial or not, still walks and lists the whole outstanding difference, so its requests, metadata bytes, hashing and memory grow with that difference, not with the budget. In the demo's budget scenario the second budget pass spends 12.4 KB to fetch 5 records, 9.5 KB of it on the walk and the listings. A pass that reaches the budget applies upserts in key byte order (so passes are deterministic), reports `.partial(remainingUpserts:)`, and the next pass continues. A large difference is still a job for a bulk snapshot, not for many small passes. Deletes download nothing, so the budget does not count them. `maxRecordsPerRequest` sizes each download and each store batch, deletes included; `maxPathsPerRequest` caps each hash or listing request. All three are clamped to at least 1.
 
 **One pass at a time.** `Reconciler` is an actor and keeps the running pass in a task. Concurrent callers share it rather than racing on the tree. Every count in a report covers all attempts of the pass and saturates instead of trapping.
 
