@@ -218,8 +218,8 @@ final class ReconcilerTests: XCTestCase {
     }
 
     func testCountsIncludeListingsReceivedBeforeARestart() async throws {
-        // About 95 differing buckets listed 16 per request; the second listing request expires
-        // after the first chunk's listings arrived.
+        // 98 differing buckets, listed 16 per request (7 requests per attempt); the second
+        // listing request expires after the first chunk's listings arrived.
         let configuration = ReconcilerConfiguration(maxPathsPerRequest: 16)
         let rig = try await rig(server: sampleRecords(100), configuration: configuration)
         await rig.source.expireBucketEntries(times: 1, afterCalls: 1)
