@@ -24,7 +24,7 @@ The usual ways to keep a replica fresh each break somewhere that matters on a ph
 | Client uploads every (key, digest) pair | Upload grows with the corpus, on the slowest link. |
 | **Merkle anti-entropy (this package)** | Requests grow with the tree's depth (while each level fits in one request) plus one per batch of changed records; bytes grow with the number of changes times the entries in each changed bucket. The server keeps no state per client: no cursor, no log, no tombstones. A delete is simply a key missing from a bucket listing. |
 
-The second reason is trust. Hashes and payloads can come from a CDN or a cache. Within a pass the replica trusts exactly one value, the snapshot's root hash (fetched from the origin over an authenticated channel), and checks everything else against it: each set of children against its parent, each bucket listing against its bucket hash, each payload against its listed SHA-256. As long as the root itself came from your origin (and SHA-256 holds), a bad cache edge cannot get a forged or corrupted chunk into the replica: the pass refuses it.
+The second reason is trust. Hashes and payloads can come from a CDN or a cache. Within a pass the replica trusts exactly one value, the snapshot's root hash (fetched from the origin over an authenticated channel), and checks everything else against it: each set of children against its parent, each bucket listing against its bucket hash, each payload against its listed SHA-256. As long as the root itself came from your origin (and SHA-256 holds), a bad cache edge cannot get a forged or corrupted chunk into the replica: the pass refuses it. That is integrity, not confidentiality: a cache can still read what passes through it (see Honest limits).
 
 ## How a pass works
 
@@ -59,7 +59,10 @@ do {
     case .partial(let remaining): scheduleAnotherPass(remaining)  // budget reached; the next pass carries on
     }
 } catch ReconcileError.integrityFailure, ReconcileError.protocolViolation {
-    myServerClient.bypassCache = true   // a cache served something the root does not vouch for
+    // A cache served something the root does not vouch for. `myServerClient` is your source,
+    // an actor (or other Sendable reference type) so this switch reaches the copy the
+    // reconciler holds. Turn it back off after a pass converges.
+    await myServerClient.setBypassCache(true)
     scheduleAnotherPass()               // your own retry policy; the next pass skips what already landed
 } catch {
     scheduleAnotherPass()               // network, store or snapshot-churn errors: retry later
@@ -71,13 +74,15 @@ Build and test it (macOS 14+, Xcode 16 or later):
 ```sh
 git clone https://github.com/rajatslakhina/anti-entropy-sync-kit.git && cd anti-entropy-sync-kit
 swift test
-python3 scripts/mutation-test.py   # optional: about 5 minutes
+python3 scripts/mutation-test.py   # optional: several minutes
 ```
 
 Add it to a package:
 
 ```swift
 .package(url: "https://github.com/rajatslakhina/anti-entropy-sync-kit.git", from: "1.0.0")
+// and in your target's dependencies:
+.product(name: "AntiEntropySync", package: "anti-entropy-sync-kit")
 ```
 
 ## What's in it
@@ -100,7 +105,7 @@ Add it to a package:
 |---|---|
 | Server: `openSnapshot` | Pin the current state and return (id, root, shape, record count). Keep each snapshot readable for as long as a pass may take (minutes, not days); `InMemoryReplicaSource` keeps the last N. |
 | Server: `nodeHashes`, `bucketEntries`, `payloads` | Read-only lookups against that snapshot's tree and data. They can be served from a cache or CDN, because the replica checks every answer. |
-| Server: the tree | A `MerkleTree` (this package, or the same hashing in your server's language) updated on every write; one SHA-256 of the payload per write, plus `depth` internal hashes. |
+| Server: the tree | A `MerkleTree` (this package, or the same hashing in your server's language) updated on every write. Per write: SHA-256 of the payload and of the key, one bucket hash over that bucket's entries, and `depth` internal hashes. |
 | App: `ReplicaStore` | Durable payloads, `loadDigests()` at launch, and `apply(upserts:deletes:)` in one transaction (for example one SQLite transaction). |
 | App: `ReplicaSource` client | The four calls over your API, with timeouts, response-size caps, and a retry from the origin after `integrityFailure`. |
 
@@ -108,20 +113,20 @@ Add it to a package:
 
 **One trusted value.** Only `openSnapshot`'s root is trusted. A child set that does not hash to its parent, a bucket listing that does not hash to its bucket, a key listed under a bucket it does not belong in, a missing or unrequested hash, bucket or payload: each stops the pass with a `protocolViolation`. A payload whose SHA-256 is not its listed digest stops it with `integrityFailure`. A whole payload batch is verified before any of it is applied.
 
-**Pinned snapshots, bounded restarts.** Every request names the snapshot the pass opened, so the pass compares against one consistent tree while the server keeps writing. If the server stops retaining that snapshot it throws `snapshotExpired`; the pass opens a new one and starts over, at most `maxRestarts` times (default 3), then gives up with `snapshotChurn`. Starting over is cheap: whatever the first attempt applied is already in the store and simply no longer differs.
+**Pinned snapshots, bounded restarts.** Every request names the snapshot the pass opened, so the pass compares against one consistent tree while the server keeps writing. If the server stops retaining that snapshot it throws `snapshotExpired`; the pass opens a new one and starts over, at most `maxRestarts` times (default 3), then gives up with `snapshotChurn`. Starting over costs no repeated payloads (whatever the first attempt applied is already in the store and no longer differs), but it does repeat the walk and the listings.
 
 **Convergence is the checkpoint.** No progress is persisted. Every applied batch is real progress, because the next pass only finds what still differs. A crash, a refused batch, a budget cut-off or an expired snapshot all recover the same way, by running another pass, provided the source eventually serves correct bytes (see Honest limits).
 
 **The tree is derived state.** The tree is never written to disk. `Reconciler.init` rebuilds it from `ReplicaStore.loadDigests()`, so a crash between a store write and a tree update cannot leave them out of step. The tree changes only after the store call returns.
 
-**Bounded downloads per pass.** `maxRecordsPerPass` caps the payloads one pass downloads, across its restarts too (in key byte order, so passes are deterministic); the pass reports `.partial(remainingUpserts:)` and the next one continues. Deletes download nothing, so the budget does not count them. `maxRecordsPerRequest` sizes each download and each store batch, deletes included; `maxPathsPerRequest` caps each hash or listing request. All three are clamped to at least 1.
+**Bounded downloads per pass.** `maxRecordsPerPass` caps the payloads one pass downloads, across its restarts too. It bounds payloads only: every pass, partial or not, still walks and lists the whole outstanding difference, so its requests, metadata bytes, hashing and memory grow with that difference, not with the budget. In the demo's budget scenario a partial pass spends 12.4 KB to fetch 5 records, 9.5 KB of it on the walk. A large difference is a job for a bulk snapshot, not for many small passes (in key byte order, so passes are deterministic); the pass reports `.partial(remainingUpserts:)` and the next one continues. Deletes download nothing, so the budget does not count them. `maxRecordsPerRequest` sizes each download and each store batch, deletes included; `maxPathsPerRequest` caps each hash or listing request. All three are clamped to at least 1.
 
 **One pass at a time.** `Reconciler` is an actor and keeps the running pass in a task. Concurrent callers share it rather than racing on the tree. Every count in a report covers all attempts of the pass and saturates instead of trapping.
 
 ### Trade-offs and rejected alternatives
 
 - **Requests versus bytes.** A wider tree means fewer levels and fewer requests, but each differing node costs `fanout` hashes. 16-way, depth 3 is the default for a few thousand records; `TreeShape` lets you choose.
-- **Bucket occupancy.** A changed key costs a listing of its whole bucket. With 4,096 buckets that is about one entry per change for a few thousand records. Buckets are capped at 65,536, so a corpus of 1 million records lists about 15 entries per change and 10 million about 150; beyond that it needs a deeper design (two-level trees or key-range splitting).
+- **Bucket occupancy.** A changed key costs a listing of its whole bucket, about 1 + records ÷ buckets entries. With 4,096 buckets and the demo's 4,000 records that is about two per change (the demo lists 25 entries for 15 changes). Buckets are capped at 65,536, so a corpus of 1 million records lists about 16 entries per change and 10 million about 150; beyond that it needs a deeper design (two-level trees or key-range splitting).
 - **Batched requests versus cacheable URLs.** Each call batches many paths, buckets or keys for one snapshot, which keeps a pass to a handful of requests but makes each response specific to one replica's differences, so a CDN will rarely have it cached. The alternative is one URL per node, per bucket and per payload digest (payloads addressed by digest never change and can be cached forever), at the cost of many more requests. This package batches, because round trips dominate on a phone; a `ReplicaSource` can still fetch payloads by digest from a CDN, since the reconciler checks each one.
 - **Many scattered changes.** When most buckets differ, the walk costs about one hash per node plus a listing of most buckets, and it is pure overhead. Measured in the demo: a first sync into an empty replica costs 2.6 MB (73 requests) against 2.3 MB of payloads. A team that expects corpus-wide rewrites (re-embedding everything with a new model), or that is filling an empty replica, should ship a bulk snapshot and use anti-entropy for the changes after it.
 - **A fixed, data-independent shape** instead of key-range splitting (prolly trees, B-tree-shaped Merkle trees). Fixed buckets make node positions identical on both sides with no negotiation, at the cost of choosing the size up front. Changing the shape means rebuilding on both sides; the reconciler refuses a mismatch rather than guessing.
@@ -132,10 +137,11 @@ Add it to a package:
 ## Honest limits
 
 - **One direction only.** The server is the source of truth; the replica follows it. There are no client writes, conflicts or merges.
-- **The root's authenticity and freshness are your transport's job.** The package checks everything against the root but does not sign it and keeps no record of the last snapshot applied. Fetch `openSnapshot` from your origin over TLS (with pinning if your threat model needs it). If you sign snapshots instead, sign (snapshot id, root, shape, expiry) together, and have your `ReplicaSource` persist the last snapshot id that reached `.converged` and refuse a lower one (ids strictly increase per corpus, across server restarts; see `SnapshotHandle.id`): a signature over the root alone lets a cache replay an older, validly signed snapshot, and the replica would "converge" back to it.
+- **The root's authenticity and freshness are your transport's job.** The package checks everything against the root but does not sign it and keeps no record of the last snapshot applied. Fetch `openSnapshot` from your origin over TLS (with pinning if your threat model needs it). If you sign snapshots instead, sign (snapshot id, root, shape, expiry) together, and have your `ReplicaSource` persist the highest snapshot id it has ever accepted from `openSnapshot` and refuse any id at or below it (ids strictly increase per corpus, across server restarts; see `SnapshotHandle.id`): a signature over the root alone lets a cache replay an older, validly signed snapshot, and the replica would "converge" back to it.
 - **The replica is only snapshot-consistent after `.converged`.** Between passes, and after a partial, refused or restarted pass, the store can hold records from two snapshots: deletes are applied before payloads are fetched, and upserts go in key order. For retrieval this matters: after a partial pass, some chunks of a re-embedded article can carry vectors from the new model and some from the old, and vectors from two models are not comparable. Query only after `.converged`, or key a document's chunks so they change together. Each store batch is atomic; the pass as a whole is not.
 - **A source that keeps serving one bad answer stops progress.** Payloads are fetched in key byte order and the walk always starts at the root, so if a cache edge keeps returning the same bad hash, listing or payload, every pass refuses it at the same point and no later key is ever fetched. The source is not told which answer failed: catch `ReconcileError.integrityFailure` or `.protocolViolation` in the app, switch your `ReplicaSource` to origin-only (cache-bypass) requests, and run another pass, as in the snippet above.
-- **No timeouts and no cancel API.** A source call that never returns holds the pass, and every later `reconcile()` joins it. Your `ReplicaSource` must time out its own requests. On iOS this also means a pass cannot honour a `BGTask` expiration handler or app suspension by itself: size `maxRecordsPerPass` (and your source's timeouts) so a pass fits the background time you have, and treat a pass that was cut short like a partial one.
+- **Integrity, not confidentiality.** Anything served through a cache or CDN can be read by it: payload text and vectors, and which buckets and keys a device asks for. Encrypt payloads end to end, or keep private and per-user corpora on authenticated paths that are not shared.
+- **No timeouts and no cancel API.** A source call that never returns holds the pass, and every later `reconcile()` joins it. Your `ReplicaSource` must time out its own requests. On iOS this also means a pass cannot honour a `BGTask` expiration handler or app suspension by itself. `maxRecordsPerPass` bounds only the payloads, not the walk (see Design decisions), so a pass with a large outstanding difference may not fit a background window however small the budget; use a bulk snapshot for large differences, and treat a pass that was cut short like a partial one.
 - **A failed pass reports no cost.** When a pass throws (`snapshotChurn`, `integrityFailure`, `protocolViolation`, a store error), its report is lost: the requests and bytes it spent, including batches it applied before failing, are not returned. Count bytes in your `ReplicaSource` if you need a cellular budget.
 - **The untrusted path controls response sizes.** `maxRecordsPerPass` bounds how many payloads are fetched, not how big they are, and a bucket listing can be long. A bad edge can make the replica hash a lot before it refuses the answer; cap response sizes in your `ReplicaSource`.
 - **One reconciler per store.** Two reconcilers over the same store keep separate trees and would undo each other's view of it.
