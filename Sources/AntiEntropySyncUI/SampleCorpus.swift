@@ -4,7 +4,8 @@ import Foundation
 /// A synthetic retrieval corpus: help-centre articles split into chunks, each chunk a payload
 /// holding its text, the name of the embedding model and a 256-byte stand-in for the vector.
 ///
-/// Hand-generated sample data, not a real corpus and not a real embedding model's output.
+/// Generated sample data (a seeded pseudo-random generator), not a real corpus and not a real
+/// embedding model's output.
 /// It is deterministic for a given seed, so the demo and the tests see the same bytes.
 public struct SampleCorpus: Sendable, Equatable {
     /// At most this many articles (the whole corpus is generated in memory).

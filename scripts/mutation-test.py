@@ -4,10 +4,12 @@
 Not mutated, because no input can tell the mutant apart (equivalent): the `max(0, …)` around the
 per-pass allowance in Reconciler.swift (recordsFetched never exceeds maxRecordsPerPass).
 
-Each mutant replaces one exact snippet in one source file, runs `swift test`, and restores the
-file. A mutant is killed when the build or any test fails. The script first checks that every
-pattern occurs exactly once (exit 1 otherwise), and exits 1 if any mutant survives or times
-out, so it can gate a commit.
+Each mutant replaces one exact snippet in one source file, builds the package and its tests
+(`swift build --build-tests`), runs `swift test`, and restores the file. A mutant is killed only
+when it builds and at least one test fails. A mutant that does not compile is reported as
+BUILD-FAIL, not as a kill, because it proves nothing about the tests. The script first checks
+that every pattern occurs exactly once (exit 1 otherwise), and exits 1 if any mutant survives,
+times out or fails to build, so it can gate a commit.
 
 Run from the package root:  python3 scripts/mutation-test.py
 """
@@ -92,6 +94,9 @@ MUTANTS = [
     (UI + "ReplicaConsoleModel.swift", "if bytes >= 1_000 {", "if bytes > 1_000 {", "KB boundary"),
     (CORE + "Reconciler.swift", "report.outcome = changedEarlier ? .converged : .alreadyInSync", "report.outcome = .alreadyInSync", "converged after a restart"),
     (CORE + "Reconciler.swift", "report.recordsFetched > 0 || report.recordsDeleted > 0", "report.recordsFetched > 0", "converged after deletes and a restart"),
+    (CORE + "Reconciler.swift", "guard answer.count == chunk.count, chunk.allSatisfy({ answer[$0] != nil }) else {\n                    throw", "guard answer.count >= chunk.count, chunk.allSatisfy({ answer[$0] != nil }) else {\n                    throw", "no extra node hashes"),
+    (CORE + "Reconciler.swift", "guard answer.count == chunk.count, chunk.allSatisfy({ answer[$0] != nil }) else {\n                throw", "guard answer.count >= chunk.count, chunk.allSatisfy({ answer[$0] != nil }) else {\n                throw", "no extra buckets"),
+    (CORE + "Reconciler.swift", "let changedEarlier = report.recordsFetched > 0 ||", "let changedEarlier = report.recordsFetched >= 0 ||", "fetched-earlier boundary"),
     (CORE + "Reconciler.swift", "let step = Swift.max(1, size)", "let step = size", "chunk size clamp"),
     (UI + "ReplicaConsoleModel.swift", "if report.recordsDeleted > 0 {", "if report.recordsDeleted >= 0 {", "deleted text"),
     (UI + "ReplicaConsoleModel.swift", "if report.restarts > 0 {", "if report.restarts >= 0 {", "restart text"),
@@ -112,8 +117,12 @@ def check_patterns() -> bool:
 
 
 def run_tests(timeout: int) -> str:
+    """Returns "build-fail", "timeout", "failed" (a test failed) or "passed"."""
     try:
-        result = subprocess.run(["swift", "test"], capture_output=True, text=True, timeout=timeout)
+        build = subprocess.run(["swift", "build", "--build-tests"], capture_output=True, text=True, timeout=timeout)
+        if build.returncode != 0:
+            return "build-fail"
+        result = subprocess.run(["swift", "test", "--skip-build"], capture_output=True, text=True, timeout=timeout)
     except subprocess.TimeoutExpired:
         return "timeout"
     return "passed" if result.returncode == 0 else "failed"
@@ -126,7 +135,7 @@ def main() -> int:
     if run_tests(600) != "passed":
         print("the unmutated suite does not pass; stopping")
         return 1
-    killed, survived, timed_out = 0, [], []
+    killed, survived, timed_out, build_failed = 0, [], [], []
     start = time.time()
     for index, (path, original, mutant, what) in enumerate(MUTANTS, 1):
         file = pathlib.Path(path)
@@ -139,6 +148,9 @@ def main() -> int:
         if outcome == "failed":
             killed += 1
             print(f"killed   {index:2} {what}", flush=True)
+        elif outcome == "build-fail":
+            build_failed.append(what)
+            print(f"BUILD-FAIL {index:2} {what}", flush=True)
         elif outcome == "timeout":
             timed_out.append(what)
             print(f"TIMEOUT  {index:2} {what}", flush=True)
@@ -146,8 +158,8 @@ def main() -> int:
             survived.append(what)
             print(f"SURVIVED {index:2} {what}", flush=True)
     print(f"{killed} of {len(MUTANTS)} killed; {len(survived)} survived; {len(timed_out)} timed out; "
-          f"{time.time() - start:.0f} s")
-    return 0 if not survived and not timed_out else 1
+          f"{len(build_failed)} failed to build; {time.time() - start:.0f} s")
+    return 0 if not survived and not timed_out and not build_failed else 1
 
 
 if __name__ == "__main__":

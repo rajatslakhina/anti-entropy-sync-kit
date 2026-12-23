@@ -8,7 +8,9 @@ import Foundation
 /// with its database and persist snapshots rather than copy them.
 ///
 /// Retention copies the corpus per snapshot (O(records) per write batch), which is fine for
-/// thousands of records and is the first thing a real server would replace.
+/// thousands of records and is the first thing a real server would replace. Its snapshot ids
+/// restart at 1 in every instance; a real server must persist the id so it keeps increasing
+/// across restarts, as `SnapshotHandle.id` requires.
 public actor InMemoryReplicaSource: ReplicaSource {
     private struct State: Sendable {
         var tree: MerkleTree
