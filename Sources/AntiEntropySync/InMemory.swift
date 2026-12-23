@@ -39,7 +39,6 @@ public actor InMemoryReplicaSource: ReplicaSource {
     /// batch that leaves the corpus unchanged (the same bytes again, or deleting an absent key)
     /// is not a new snapshot, so the id stays the same, as `SnapshotHandle.id` requires.
     public func write(_ changes: [RecordKey: Data?]) {
-        guard !changes.isEmpty else { return }
         let before = current.tree.root
         for (key, value) in changes {
             if let value {

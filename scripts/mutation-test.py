@@ -83,7 +83,6 @@ MUTANTS = [
     (CORE + "Reconciler.swift", "let allowance = max(0, configuration.maxRecordsPerPass - report.recordsFetched)", "let allowance = max(0, configuration.maxRecordsPerPass)", "budget covers restarts"),
     (CORE + "Reconciler.swift", "        let result = await task.result\n", "        let result = await withTaskCancellationHandler { await task.result } onCancel: { task.cancel() }\n", "caller cancel does not cancel the pass"),
     (CORE + "Reconciler.swift", "guard snapshot.shape == tree.shape else {", "guard snapshot.shape == tree.shape || true else {", "shape check"),
-    (CORE + "InMemory.swift", "guard !changes.isEmpty else { return }", "_ = changes.isEmpty", "empty write is not a snapshot"),
     (UI + "SampleCorpus.swift", "self.chunksPerArticle = min(max(1, chunksPerArticle), Self.maximumChunksPerArticle)", "self.chunksPerArticle = min(max(0, chunksPerArticle), Self.maximumChunksPerArticle)", "chunks lower clamp"),
     (UI + "SampleCorpus.swift", "self.chunksPerArticle = min(max(1, chunksPerArticle), Self.maximumChunksPerArticle)", "self.chunksPerArticle = max(1, chunksPerArticle)", "chunks upper clamp"),
     (UI + "SampleCorpus.swift", "self.articles = min(max(1, articles), Self.maximumArticles)", "self.articles = min(articles, Self.maximumArticles)", "articles lower clamp"),

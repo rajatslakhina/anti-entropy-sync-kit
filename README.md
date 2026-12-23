@@ -65,6 +65,8 @@ do {
     // reconciler holds. Turn it back off after a pass converges.
     await myServerClient.setBypassCache(true)
     scheduleAnotherPass()               // your own retry policy; the next pass skips what already landed
+} catch ReconcileError.shapeMismatch {
+    reportConfigurationError()          // server and app disagree on the tree shape: retrying cannot help
 } catch {
     scheduleAnotherPass()               // network or store errors: retry later
 }
