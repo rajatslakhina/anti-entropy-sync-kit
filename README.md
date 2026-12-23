@@ -6,6 +6,10 @@ An app that does retrieval on the device (help-centre search, an offline assista
 
 In the demo's default scenario the server re-embeds one article with a new model (10 chunks), deletes 2 chunks and adds 3. The replica of 4,000 chunks finds and applies exactly those 15 changes in **6 requests and 21.2 KB** (7.5 KB of payloads and an estimated 13.7 KB of hashes and listings), where downloading everything again would cost 2.3 MB. The numbers are pinned by `ScenarioTests`.
 
+<p align="center">
+  <img src="docs/demo-reembed.png" width="300" alt="The demo after the re-embed scenario: server and replica roots match; 14 subtrees repaired; the last pass converged in 6 requests, fetching 13 of 4,001 records, 21.2 KB against a 2.3 MB full re-download.">
+</p>
+
 - Demo app: [anti-entropy-sync-kit-demo-app](https://github.com/rajatslakhina/anti-entropy-sync-kit-demo-app) (separate repository; it depends on this package by its GitHub URL, pinned to one exact release)
 - Release notes, with the build, test and mutation results for each tag: [Releases](https://github.com/rajatslakhina/anti-entropy-sync-kit/releases)
 
@@ -48,11 +52,26 @@ let reconciler = try await Reconciler(
     shape: .standard,               // must match the server's shape
     configuration: ReconcilerConfiguration(maxRecordsPerPass: 2_000)
 )
-let report = try await reconciler.reconcile()
-switch report.outcome {
-case .alreadyInSync, .converged: break
-case .partial(let remaining): scheduleAnotherPass(remaining)   // budget reached; the next pass carries on
+do {
+    let report = try await reconciler.reconcile()
+    switch report.outcome {
+    case .alreadyInSync, .converged: enableRetrieval()            // the replica is one snapshot again
+    case .partial(let remaining): scheduleAnotherPass(remaining)  // budget reached; the next pass carries on
+    }
+} catch ReconcileError.integrityFailure, ReconcileError.protocolViolation {
+    myServerClient.bypassCache = true   // a cache served something the root does not vouch for
+    scheduleAnotherPass()               // your own retry policy; the next pass skips what already landed
+} catch {
+    scheduleAnotherPass()               // network, store or snapshot-churn errors: retry later
 }
+```
+
+Build and test it (macOS 14+, Xcode 16 or later):
+
+```sh
+git clone https://github.com/rajatslakhina/anti-entropy-sync-kit.git && cd anti-entropy-sync-kit
+swift test
+python3 scripts/mutation-test.py   # optional: about 5 minutes
 ```
 
 Add it to a package:
@@ -95,14 +114,15 @@ Add it to a package:
 
 **The tree is derived state.** The tree is never written to disk. `Reconciler.init` rebuilds it from `ReplicaStore.loadDigests()`, so a crash between a store write and a tree update cannot leave them out of step. The tree changes only after the store call returns.
 
-**Bounded downloads per pass.** `maxRecordsPerPass` caps the payloads one pass downloads (in key byte order, so passes are deterministic); the pass reports `.partial(remainingUpserts:)` and the next one continues. Deletes download nothing, so the budget does not count them. `maxRecordsPerRequest` sizes each download and each store batch, deletes included; `maxPathsPerRequest` caps each hash or listing request. All three are clamped to at least 1.
+**Bounded downloads per pass.** `maxRecordsPerPass` caps the payloads one pass downloads, across its restarts too (in key byte order, so passes are deterministic); the pass reports `.partial(remainingUpserts:)` and the next one continues. Deletes download nothing, so the budget does not count them. `maxRecordsPerRequest` sizes each download and each store batch, deletes included; `maxPathsPerRequest` caps each hash or listing request. All three are clamped to at least 1.
 
 **One pass at a time.** `Reconciler` is an actor and keeps the running pass in a task. Concurrent callers share it rather than racing on the tree. Every count in a report covers all attempts of the pass and saturates instead of trapping.
 
 ### Trade-offs and rejected alternatives
 
 - **Requests versus bytes.** A wider tree means fewer levels and fewer requests, but each differing node costs `fanout` hashes. 16-way, depth 3 is the default for a few thousand records; `TreeShape` lets you choose.
-- **Bucket occupancy.** A changed key costs a listing of its whole bucket. With 4,096 buckets that is about one entry per change for a few thousand records; buckets are capped at 65,536, so a corpus of millions would list hundreds of entries per change, and needs a deeper design (two-level trees or key-range splitting).
+- **Bucket occupancy.** A changed key costs a listing of its whole bucket. With 4,096 buckets that is about one entry per change for a few thousand records. Buckets are capped at 65,536, so a corpus of 1 million records lists about 15 entries per change and 10 million about 150; beyond that it needs a deeper design (two-level trees or key-range splitting).
+- **Batched requests versus cacheable URLs.** Each call batches many paths, buckets or keys for one snapshot, which keeps a pass to a handful of requests but makes each response specific to one replica's differences, so a CDN will rarely have it cached. The alternative is one URL per node, per bucket and per payload digest (payloads addressed by digest never change and can be cached forever), at the cost of many more requests. This package batches, because round trips dominate on a phone; a `ReplicaSource` can still fetch payloads by digest from a CDN, since the reconciler checks each one.
 - **Many scattered changes.** When most buckets differ, the walk costs about one hash per node plus a listing of most buckets, and it is pure overhead. Measured in the demo: a first sync into an empty replica costs 2.6 MB (73 requests) against 2.3 MB of payloads. A team that expects corpus-wide rewrites (re-embedding everything with a new model), or that is filling an empty replica, should ship a bulk snapshot and use anti-entropy for the changes after it.
 - **A fixed, data-independent shape** instead of key-range splitting (prolly trees, B-tree-shaped Merkle trees). Fixed buckets make node positions identical on both sides with no negotiation, at the cost of choosing the size up front. Changing the shape means rebuilding on both sides; the reconciler refuses a mismatch rather than guessing.
 - **Probabilistic set reconciliation** (Bloom filters, invertible Bloom lookup tables) can need fewer round trips, but decoding can fail and needs a fallback. Rejected for a path where every answer has to be checkable.
@@ -112,15 +132,16 @@ Add it to a package:
 ## Honest limits
 
 - **One direction only.** The server is the source of truth; the replica follows it. There are no client writes, conflicts or merges.
-- **The root's authenticity and freshness are your transport's job.** The package checks everything against the root but does not sign it and keeps no record of the last snapshot applied. Fetch `openSnapshot` from your origin over TLS (with pinning if your threat model needs it). If you sign snapshots instead, sign (snapshot id, root, shape, expiry) together, and have your `ReplicaSource` persist the last id it accepted and refuse a lower one: a signature over the root alone lets a cache replay an older, validly signed snapshot, and the replica would "converge" back to it.
+- **The root's authenticity and freshness are your transport's job.** The package checks everything against the root but does not sign it and keeps no record of the last snapshot applied. Fetch `openSnapshot` from your origin over TLS (with pinning if your threat model needs it). If you sign snapshots instead, sign (snapshot id, root, shape, expiry) together, and have your `ReplicaSource` persist the last snapshot id that reached `.converged` and refuse a lower one (ids strictly increase per corpus, across server restarts; see `SnapshotHandle.id`): a signature over the root alone lets a cache replay an older, validly signed snapshot, and the replica would "converge" back to it.
 - **The replica is only snapshot-consistent after `.converged`.** Between passes, and after a partial, refused or restarted pass, the store can hold records from two snapshots: deletes are applied before payloads are fetched, and upserts go in key order. For retrieval this matters: after a partial pass, some chunks of a re-embedded article can carry vectors from the new model and some from the old, and vectors from two models are not comparable. Query only after `.converged`, or key a document's chunks so they change together. Each store batch is atomic; the pass as a whole is not.
-- **A source that keeps serving one bad payload stops progress.** Payloads are fetched in key byte order, so if a cache edge keeps returning the same corrupted bytes, every pass fails at that batch and later keys are never fetched. Integrity holds; liveness does not. Your `ReplicaSource` should retry an `integrityFailure` key from the origin, bypassing the cache.
-- **No timeouts and no cancel API.** A source call that never returns holds the pass, and every later `reconcile()` joins it. Your `ReplicaSource` must time out its own requests.
+- **A source that keeps serving one bad answer stops progress.** Payloads are fetched in key byte order and the walk always starts at the root, so if a cache edge keeps returning the same bad hash, listing or payload, every pass refuses it at the same point and no later key is ever fetched. The source is not told which answer failed: catch `ReconcileError.integrityFailure` or `.protocolViolation` in the app, switch your `ReplicaSource` to origin-only (cache-bypass) requests, and run another pass, as in the snippet above.
+- **No timeouts and no cancel API.** A source call that never returns holds the pass, and every later `reconcile()` joins it. Your `ReplicaSource` must time out its own requests. On iOS this also means a pass cannot honour a `BGTask` expiration handler or app suspension by itself: size `maxRecordsPerPass` (and your source's timeouts) so a pass fits the background time you have, and treat a pass that was cut short like a partial one.
+- **A failed pass reports no cost.** When a pass throws (`snapshotChurn`, `integrityFailure`, `protocolViolation`, a store error), its report is lost: the requests and bytes it spent, including batches it applied before failing, are not returned. Count bytes in your `ReplicaSource` if you need a cellular budget.
 - **The untrusted path controls response sizes.** `maxRecordsPerPass` bounds how many payloads are fetched, not how big they are, and a bucket listing can be long. A bad edge can make the replica hash a lot before it refuses the answer; cap response sizes in your `ReplicaSource`.
 - **One reconciler per store.** Two reconcilers over the same store keep separate trees and would undo each other's view of it.
 - **No wire format or server ships.** `ReplicaSource` is a protocol; you write the network client and the server endpoints. `InMemoryReplicaSource` shows what the server must do, but it copies the whole corpus for every retained snapshot, which a real server would replace with persisted snapshots.
 - **Your store must apply batches atomically.** The reconciler updates its tree only after `apply` returns. A store that reports success for a write it dropped is not noticed by the running reconciler; a reconciler opened afterwards rebuilds its tree from what the store really holds and repairs the gap (tested).
-- **Cancelling a caller does not cancel the pass.** The shared pass runs to completion (tested), so the next caller is never left with half a pass. A caller that joins a running pass gets that pass's result, which does not include server writes made after its snapshot; call again for those.
+- **Cancelling a caller does not cancel the pass.** The shared pass runs to completion (tested with a source that stops a cancelled pass), so a caller that joins it never receives a cancellation error caused by another caller. A caller that joins a running pass gets that pass's result, which does not include server writes made after its snapshot; call again for those.
 - **`metadataBytes` is an estimate** (32 bytes per hash, key length + 32 per listed entry), not a measurement of any wire format.
 - **SHA-256 collisions are assumed not to happen.**
 - **The sample corpus is synthetic**: generated text and random bytes standing in for embedding vectors, not output of a real embedding model.
@@ -129,9 +150,9 @@ Add it to a package:
 
 ## Verification
 
-- `swift build -Xswiftc -warnings-as-errors` and `swift test -Xswiftc -warnings-as-errors` run in CI on every push to `main` (see the [Actions tab](https://github.com/rajatslakhina/anti-entropy-sync-kit/actions)); a second CI job builds both modules for the iOS Simulator.
-- 78 XCTest tests cover the tree's boundaries and golden hash vectors, convergence and exact request counts, budgets at and around the limit, snapshot expiry and churn, twelve kinds of lying or broken server answer, store failures, and concurrent callers. Tests that wait on a concurrent event bound the wait, so a broken implementation fails instead of hanging.
-- `scripts/mutation-test.py` applies 60 deliberate bugs (flipped comparisons, removed checks, wrong domain bytes, broken clamps) one at a time and requires the suite to fail on every one. It runs locally, not in CI (it takes several minutes; mutants cover both modules). Each release's notes give its result for that tag.
+- CI runs three jobs on every push to `main` (see the [Actions tab](https://github.com/rajatslakhina/anti-entropy-sync-kit/actions)): `swift build` and `swift test` with warnings as errors on the newest macOS runner; a build of both modules for the iOS Simulator; and the same build, tests and iOS build with Xcode 16 on a macOS 15 runner, the oldest toolchain this README claims.
+- 82 XCTest tests cover the tree's boundaries and golden hash vectors, convergence and exact request counts, budgets at and around the limit, snapshot expiry and churn, twelve kinds of lying or broken server answer, store failures, and concurrent callers. Tests that wait for a concurrent event (a pass reaching the server, a caller joining it) bound that wait, so a broken implementation fails there instead of hanging.
+- `scripts/mutation-test.py` applies 72 deliberate bugs (flipped comparisons, removed checks, wrong domain bytes, broken clamps) one at a time and requires the suite to fail on every one. It runs locally, not in CI (it takes several minutes; mutants cover both modules). Each release's notes give its result for that tag.
 - The demo app was run on an iOS Simulator for each scenario, with screenshots in the [demo repository](https://github.com/rajatslakhina/anti-entropy-sync-kit-demo-app).
 
 ## License

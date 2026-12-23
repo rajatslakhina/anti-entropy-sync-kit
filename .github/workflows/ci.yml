@@ -74,8 +74,13 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - name: Toolchain
-        run: xcodebuild -version && swift --version
+      # Select Xcode 16 explicitly and fail unless it is what runs, so this job proves the
+      # oldest toolchain the READMEs claim rather than whatever the image defaults to.
+      - name: Select Xcode 16
+        run: |
+          sudo xcode-select -s /Applications/Xcode_16.4.app
+          xcodebuild -version | head -1 | grep -q '^Xcode 16' || { xcodebuild -version; exit 1; }
+          xcodebuild -version && swift --version
       - name: Build and test
         run: |
           set -o pipefail
