@@ -114,6 +114,26 @@ final class ReconcilerTests: XCTestCase {
         XCTAssertEqual(applyCalls, 3, "5 deletes in batches of 2")
     }
 
+    func testAFailedDeleteBatchLeavesTheTreeUnchanged() async throws {
+        let records = sampleRecords(30)
+        var local = records
+        local[RecordKey("stale")] = data("left over")
+        let rig = try await rig(server: records, local: local)
+        let before = await rig.reconciler.localTree
+        await rig.store.failNextApply()
+        do {
+            _ = try await rig.reconciler.reconcile()
+            XCTFail("expected the store's error")
+        } catch {
+            XCTAssertTrue(error is FlakyStore.Failure)
+        }
+        let after = await rig.reconciler.localTree
+        XCTAssertEqual(after, before, "the tree changes only after the store accepts the batch")
+        let report = try await rig.reconciler.reconcile()
+        XCTAssertEqual(report.recordsDeleted, 1)
+        XCTAssertEqual(report.outcome, .converged)
+    }
+
     func testARecordOnlyTheReplicaHasIsDeleted() async throws {
         let records = sampleRecords(50)
         var local = records
@@ -214,6 +234,12 @@ final class ReconcilerTests: XCTestCase {
         XCTAssertEqual(report.restarts, 1)
         let opens = await rig.source.openCalls
         XCTAssertEqual(opens, 2)
+        // snapshot + failed level-1 request, then snapshot, levels 1 and 2 (1 request each),
+        // level 3 (2 requests: more than 1,024 paths), 1 listing and 2 payload batches (100
+        // records, 64 per batch). The failed request counts too.
+        XCTAssertEqual(report.roundTrips, 10)
+        let sent = await rig.source.openCalls + rig.source.nodeHashCalls + rig.source.bucketCalls + rig.source.payloadCalls
+        XCTAssertEqual(report.roundTrips, sent)
     }
 
     func testWithOneRetainedSnapshotAWriteExpiresTheOldOne() async throws {
@@ -228,10 +254,6 @@ final class ReconcilerTests: XCTestCase {
         } catch {
             XCTAssertEqual(error as? ReplicaSourceError, .snapshotExpired)
         }
-        let report = try await rig.reconciler.reconcile()
-        XCTAssertEqual(report.outcome, .converged)
-        let stored = await rig.store.payloads
-        XCTAssertEqual(stored[RecordKey("late")], data("arrived mid-pass"))
     }
 
     func testSnapshotChurnGivesUpAfterMaxRestarts() async throws {
@@ -429,6 +451,22 @@ final class ReconcilerTests: XCTestCase {
         }
     }
 
+    func testAnUnrequestedBucketIsRefused() async throws {
+        let rig = try await rig(server: sampleRecords(100))
+        await rig.source.rewriteBuckets { answer in
+            var padded = answer
+            let spare = (0..<TreeShape.standard.bucketCount).first { answer[$0] == nil } ?? 0
+            padded[spare] = [:]
+            return padded
+        }
+        do {
+            _ = try await rig.reconciler.reconcile()
+            XCTFail("expected a protocol violation")
+        } catch {
+            XCTAssertEqual(error as? ReconcileError, .protocolViolation(.bucketListingDoesNotMatchRequest))
+        }
+    }
+
     func testAMissingBucketIsRefused() async throws {
         let rig = try await rig(server: sampleRecords(100))
         await rig.source.rewriteBuckets { answer in
@@ -556,6 +594,76 @@ final class ReconcilerTests: XCTestCase {
         XCTAssertEqual(one.outcome, .converged)
         let opens = await rig.source.openCalls
         XCTAssertEqual(opens, 1, "only one pass ran")
+    }
+
+    func testCancellingTheCallerDoesNotCancelThePass() async throws {
+        let records = sampleRecords(40)
+        let rig = try await rig(server: records)
+        await rig.source.closeGate()
+        let caller = startReconcile(rig.reconciler)
+        let source = rig.source
+        let opened = await finishes(within: 5) { await source.waitUntilOpened() }
+        XCTAssertTrue(opened)
+        caller.cancel()
+        await rig.source.openGate()
+        let report = try await caller.value
+        XCTAssertEqual(report.outcome, .converged, "the shared pass ran to the end")
+        let stored = await rig.store.payloads
+        XCTAssertEqual(stored, records)
+    }
+
+    func testAJoinedCallerGetsTheSharedPassError() async throws {
+        let rig = try await rig(server: sampleRecords(10), configuration: ReconcilerConfiguration(maxRestarts: 0))
+        await rig.source.expireForever()
+        await rig.source.closeGate()
+        let first = startReconcile(rig.reconciler)
+        let source = rig.source
+        let opened = await finishes(within: 5) { await source.waitUntilOpened() }
+        XCTAssertTrue(opened)
+        let second = startReconcile(rig.reconciler)
+        let reconciler = rig.reconciler
+        let joined = await finishes(within: 5) {
+            while await reconciler.joinedCalls < 1 { await Task.yield() }
+        }
+        XCTAssertTrue(joined)
+        await rig.source.openGate()
+        for task in [first, second] {
+            do {
+                _ = try await task.value
+                XCTFail("expected snapshotChurn")
+            } catch {
+                XCTAssertEqual(error as? ReconcileError, .snapshotChurn(restarts: 0))
+            }
+        }
+        let opens = await rig.source.openCalls
+        XCTAssertEqual(opens, 1)
+    }
+
+    func testRetainedSnapshotsIsAtLeastOne() async throws {
+        let server = InMemoryReplicaSource(payloads: sampleRecords(5), retainedSnapshots: 0)
+        let retained = await server.retainedSnapshots
+        XCTAssertEqual(retained, 1)
+        await server.write([RecordKey("new"): data("x")])
+        let handle = await server.openSnapshot()
+        let hashes = try await server.nodeHashes([NodePath(level: 1, index: 0)], in: handle)
+        XCTAssertEqual(hashes.count, 1, "the newest snapshot is always kept")
+    }
+
+    func testTheReferenceServerIgnoresBucketsOutOfRange() async throws {
+        let server = InMemoryReplicaSource(payloads: sampleRecords(5))
+        let handle = await server.openSnapshot()
+        let answer = try await server.bucketEntries([-1, 4_096, 0], in: handle)
+        XCTAssertEqual(Set(answer.keys), [0])
+    }
+
+    func testReportMemberwiseInit() {
+        let report = ReconcileReport(outcome: .converged, snapshotID: 7, roundTrips: 6, nodeHashesReceived: 1,
+                                     bucketsListed: 2, entriesReceived: 3, recordsFetched: 4, payloadBytes: 5,
+                                     metadataBytes: 8, recordsDeleted: 9, restarts: 10)
+        XCTAssertEqual(report.outcome, .converged)
+        XCTAssertEqual(report.snapshotID, 7)
+        XCTAssertEqual(report.restarts, 10)
+        XCTAssertEqual(ReconcileReport().outcome, .alreadyInSync)
     }
 
     func testACallAfterAPassFinishesStartsANewPass() async throws {

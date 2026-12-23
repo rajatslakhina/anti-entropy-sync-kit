@@ -7,22 +7,24 @@ import Foundation
 /// Hand-generated sample data, not a real corpus and not a real embedding model's output.
 /// It is deterministic for a given seed, so the demo and the tests see the same bytes.
 public struct SampleCorpus: Sendable, Equatable {
+    /// At most this many articles (the whole corpus is generated in memory).
+    public static let maximumArticles = 1_000
+    /// At most this many chunks per article, so at most 10,000 records in all.
+    public static let maximumChunksPerArticle = 10
+
     public let articles: Int
     public let chunksPerArticle: Int
     public let seed: UInt64
 
-    /// Negative or zero sizes are raised to 1.
+    /// Sizes are clamped to 1...maximumArticles and 1...maximumChunksPerArticle.
     public init(articles: Int = 400, chunksPerArticle: Int = 10, seed: UInt64 = 2026) {
-        self.articles = max(1, articles)
-        self.chunksPerArticle = max(1, chunksPerArticle)
+        self.articles = min(max(1, articles), Self.maximumArticles)
+        self.chunksPerArticle = min(max(1, chunksPerArticle), Self.maximumChunksPerArticle)
         self.seed = seed
     }
 
-    /// Records in the corpus.
-    public var recordCount: Int {
-        let (product, overflow) = articles.multipliedReportingOverflow(by: chunksPerArticle)
-        return overflow ? Int.max : product
-    }
+    /// Records in the corpus (at most 10,000, so the product cannot overflow).
+    public var recordCount: Int { articles * chunksPerArticle }
 
     /// The key of chunk `chunk` of article `article`.
     public static func key(article: Int, chunk: Int) -> RecordKey {
@@ -51,10 +53,14 @@ public struct SampleCorpus: Sendable, Equatable {
             // `next() % count` is in 0..<count, so the index is always valid.
             text += " " + words[Int(rng.next() % UInt64(words.count))]
         }
+        // Different models give different vectors for the same text: the model name's bytes
+        // (FNV-1a) seed the vector's generator.
+        var modelHash: UInt64 = 0xcbf2_9ce4_8422_2325
+        for byte in model.utf8 { modelHash = (modelHash ^ UInt64(byte)) &* 0x0000_0100_0000_01b3 }
+        var vectorRNG = SplitMix64(seed: rng.next() ^ modelHash)
         var vector = [UInt8](repeating: 0, count: 256)
         for index in vector.indices {
-            // Different models give different vectors for the same text.
-            vector[index] = UInt8(truncatingIfNeeded: rng.next() ^ UInt64(model.utf8.count &* 31))
+            vector[index] = UInt8(truncatingIfNeeded: vectorRNG.next())
         }
         let body = "model=\(model)\ntext=\(text)\nvector=\(Data(vector).base64EncodedString())\n"
         return Data(body.utf8)

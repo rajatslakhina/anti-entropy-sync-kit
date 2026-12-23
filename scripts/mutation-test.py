@@ -14,6 +14,7 @@ import sys
 import time
 
 CORE = "Sources/AntiEntropySync/"
+UI = "Sources/AntiEntropySyncUI/"
 MUTANTS = [
     # (file, original, mutant, what it breaks)
     (CORE + "Primitives.swift", "guard bytes.count == Self.byteCount", "guard bytes.count != Self.byteCount", "digest length check"),
@@ -52,11 +53,28 @@ MUTANTS = [
     (CORE + "Reconciler.swift", "guard payloads.count == batch.count, batch.allSatisfy({ payloads[$0] != nil }) else", "guard payloads.count == batch.count else", "every requested payload present"),
     (CORE + "Reconciler.swift", "for key in entries.keys where shape.bucket(for: key) != bucket {", "for key in entries.keys where shape.bucket(for: key) != bucket && false {", "key in wrong bucket"),
     (CORE + "Reconciler.swift", "MerkleTree.bucketHash(of: entries) == expected", "MerkleTree.bucketHash(of: entries) == expected || true", "bucket listing hash check"),
-    (CORE + "Reconciler.swift", "if inFlight?.generation == generation { inFlight = nil }", "if inFlight?.generation != generation { inFlight = nil }", "in-flight cleared"),
+    (CORE + "Reconciler.swift", "        inFlight = nil\n", "", "in-flight cleared"),
     (CORE + "Reconciler.swift", "if let running = inFlight {", "if let running = inFlight, Bool(\"false\") == true {", "callers join the running pass"),
     (CORE + "Reconciler.swift", "self.maxRecordsPerPass = max(1, maxRecordsPerPass)", "self.maxRecordsPerPass = max(0, maxRecordsPerPass)", "budget clamp"),
     (CORE + "Reconciler.swift", "self.maxRestarts = max(0, maxRestarts)", "self.maxRestarts = maxRestarts", "restart clamp"),
     (CORE + "Reconciler.swift", "return overflow ? (rhs > 0 ? Int.max : Int.min) : sum", "return overflow ? (rhs < 0 ? Int.max : Int.min) : sum", "saturating add direction"),
+    (CORE + "Reconciler.swift", "self.maxPathsPerRequest = max(1, maxPathsPerRequest)", "self.maxPathsPerRequest = maxPathsPerRequest", "paths-per-request clamp"),
+    (CORE + "Reconciler.swift", "self.maxRecordsPerRequest = max(1, maxRecordsPerRequest)", "self.maxRecordsPerRequest = max(2, maxRecordsPerRequest)", "records-per-request clamp"),
+    (CORE + "Reconciler.swift", "return (lhs < 0) == (rhs < 0) ? Int.max : Int.min", "return (lhs < 0) != (rhs < 0) ? Int.max : Int.min", "saturating multiply sign"),
+    (CORE + "Reconciler.swift", "                try await store.apply(upserts: [:], deletes: batch)\n                for key in batch { tree.remove(key) }\n", "                for key in batch { tree.remove(key) }\n                try await store.apply(upserts: [:], deletes: batch)\n", "tree changes after the store (deletes)"),
+    (CORE + "Reconciler.swift", "        report.roundTrips = Saturating.add(report.roundTrips, 1)\n        let snapshot", "        let snapshot", "count snapshot requests"),
+    (CORE + "Reconciler.swift", "                report.roundTrips = Saturating.add(report.roundTrips, 1)\n                let answer = try await source.nodeHashes", "                let answer = try await source.nodeHashes", "count node-hash requests"),
+    (CORE + "Reconciler.swift", "            report.roundTrips = Saturating.add(report.roundTrips, 1)\n            let answer = try await source.bucketEntries", "            let answer = try await source.bucketEntries", "count listing requests"),
+    (CORE + "Reconciler.swift", "            report.roundTrips = Saturating.add(report.roundTrips, 1)\n            let payloads = try await source.payloads", "            let payloads = try await source.payloads", "count payload requests"),
+    (CORE + "Primitives.swift", "return byte < 0x10 ? \"0\" + digits : digits", "return byte <= 0x10 ? \"0\" + digits : digits", "hex padding"),
+    (CORE + "MerkleTree.swift", "if buckets[bucket]?.isEmpty == true { buckets[bucket] = nil }", "_ = 0", "empty bucket removed"),
+    (CORE + "InMemory.swift", "self.retainedSnapshots = max(1, retainedSnapshots)", "self.retainedSnapshots = retainedSnapshots", "retention clamp"),
+    (CORE + "InMemory.swift", "for bucket in buckets where (0..<shape.bucketCount).contains(bucket) {", "for bucket in buckets where (-1..<shape.bucketCount + 1).contains(bucket) {", "reference server bucket range"),
+    (UI + "ReplicaConsoleModel.swift", "            lastReport = nil\n            lastError = error", "            lastError = error", "refused pass clears the report"),
+    (UI + "ReplicaConsoleModel.swift", "        serverRevision += 1\n", "", "change server revision"),
+    (UI + "SampleCorpus.swift", "self.articles = min(max(1, articles), Self.maximumArticles)", "self.articles = max(1, articles)", "corpus size clamp"),
+    (UI + "SampleCorpus.swift", "var vectorRNG = SplitMix64(seed: rng.next() ^ modelHash)", "var vectorRNG = SplitMix64(seed: rng.next())", "model changes the vector"),
+    (UI + "ReplicaConsoleModel.swift", "return overflow ? Int.max : sum\n    }\n\n    /// Bytes", "return sum\n    }\n\n    /// Bytes", "total bytes saturate"),
     (CORE + "InMemory.swift", "retained.keys.sorted().suffix(retainedSnapshots)", "retained.keys.sorted().suffix(retainedSnapshots + 1)", "snapshot retention"),
     (CORE + "InMemory.swift", "guard let state = retained[snapshot.id], state.tree.root == snapshot.root else {", "guard let state = retained[snapshot.id] ?? Optional(current) else {", "expired snapshots refused"),
 ]

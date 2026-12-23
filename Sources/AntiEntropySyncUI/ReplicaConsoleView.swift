@@ -81,6 +81,9 @@ public struct ReplicaConsoleView: View {
                             .aspectRatio(1, contentMode: .fit)
                     }
                 }
+                // Narrow enough that the cost card and the pass log fit on one iPhone screen.
+                .frame(maxWidth: 240)
+                .frame(maxWidth: .infinity)
                 .accessibilityElement(children: .ignore)
                 .accessibilityLabel("\(differs) subtrees differ, \(repaired) repaired by the last pass")
             }

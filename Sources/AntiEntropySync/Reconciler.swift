@@ -45,7 +45,7 @@ public struct ReconcileReport: Sendable, Equatable {
     public internal(set) var outcome: ReconcileOutcome = .alreadyInSync
     /// The snapshot the pass finished against.
     public internal(set) var snapshotID: UInt64 = 0
-    /// Requests sent to the source, across restarts.
+    /// Requests sent to the source, across restarts, including requests that failed.
     public internal(set) var roundTrips = 0
     /// Node hashes received (all levels below the root).
     public internal(set) var nodeHashesReceived = 0
@@ -65,7 +65,35 @@ public struct ReconcileReport: Sendable, Equatable {
     /// Times the pass started over because its snapshot expired.
     public internal(set) var restarts = 0
 
+    /// An empty report (`.alreadyInSync`, every count 0).
     public init() {}
+
+    /// A report with every field given, for example to drive UI tests of your own.
+    public init(
+        outcome: ReconcileOutcome,
+        snapshotID: UInt64,
+        roundTrips: Int,
+        nodeHashesReceived: Int,
+        bucketsListed: Int,
+        entriesReceived: Int,
+        recordsFetched: Int,
+        payloadBytes: Int,
+        metadataBytes: Int,
+        recordsDeleted: Int,
+        restarts: Int
+    ) {
+        self.outcome = outcome
+        self.snapshotID = snapshotID
+        self.roundTrips = roundTrips
+        self.nodeHashesReceived = nodeHashesReceived
+        self.bucketsListed = bucketsListed
+        self.entriesReceived = entriesReceived
+        self.recordsFetched = recordsFetched
+        self.payloadBytes = payloadBytes
+        self.metadataBytes = metadataBytes
+        self.recordsDeleted = recordsDeleted
+        self.restarts = restarts
+    }
 }
 
 /// A response that breaks the protocol. The pass stops and applies nothing further.
@@ -105,24 +133,31 @@ public enum ReconcileError: Error, Sendable, Equatable {
 ///    check each set of children against its parent (`depth` levels, batched);
 /// 3. list the differing buckets and check each listing against its bucket hash;
 /// 4. delete local keys the snapshot lacks, then download, verify and apply changed payloads
-///    in batches;
+///    in batches.
 ///
 /// When the pass applies everything, the local tree equals the snapshot tree by construction:
 /// every bucket that differed was replaced by a listing verified against the root.
 ///
-/// Requests per pass grow with the depth, not with the number of differences (as long as each
-/// level fits in one request); bytes grow with the number of differences.
+/// Requests per pass: one for the snapshot, one per level while each level fits in
+/// `maxPathsPerRequest`, one per `maxPathsPerRequest` differing buckets, and one per
+/// `maxRecordsPerRequest` changed records. Bytes grow with the number of changes times the
+/// entries in each changed bucket.
 ///
-/// Concurrency: one pass at a time per reconciler. A `reconcile()` call that arrives while a
-/// pass is running waits for that pass and gets its report. Cancelling a caller does not
-/// cancel the shared pass. The tree and the store are changed only inside the running pass.
+/// Between passes, and after a partial, refused or restarted pass, the store can hold records
+/// from two snapshots. Each store batch is atomic; the pass as a whole is not.
+///
+/// Concurrency: one pass at a time per reconciler, and one reconciler per store. A
+/// `reconcile()` call that arrives while a pass is running waits for that pass and gets its
+/// result (report or error), which reflects the snapshot that pass pinned; call again for
+/// changes made after it. Cancelling a caller does not cancel the shared pass. There is no
+/// timeout: a source call that never returns holds every caller, so the source must time out
+/// its own requests. The tree and the store are changed only inside the running pass.
 public actor Reconciler {
     private let store: any ReplicaStore
     private let source: any ReplicaSource
     private let configuration: ReconcilerConfiguration
     private var tree: MerkleTree
-    private var inFlight: (generation: UInt64, task: Task<ReconcileReport, Error>)?
-    private var nextGeneration: UInt64 = 0
+    private var inFlight: Task<ReconcileReport, Error>?
     /// Calls that joined a running pass instead of starting one (for tests).
     private(set) var joinedCalls = 0
 
@@ -150,15 +185,15 @@ public actor Reconciler {
     public func reconcile() async throws -> ReconcileReport {
         if let running = inFlight {
             joinedCalls += 1
-            return try await running.task.value
+            return try await running.value
         }
-        nextGeneration &+= 1
-        let generation = nextGeneration
+        // Unstructured on purpose: cancelling this caller must not cancel the shared pass.
         let task = Task { try await self.runPass() }
-        inFlight = (generation, task)
+        inFlight = task
         let result = await task.result
-        // Clear only our own entry; a newer pass may have started after this one finished.
-        if inFlight?.generation == generation { inFlight = nil }
+        // Only the caller that started the pass clears it; every other caller joins it while
+        // it is set, so no other pass can have started in between.
+        inFlight = nil
         return try result.get()
     }
 
@@ -181,8 +216,9 @@ public actor Reconciler {
     }
 
     private func attempt(_ report: inout ReconcileReport) async throws {
-        let snapshot = try await source.openSnapshot()
+        // Counted before sending, so a request that throws (an expired snapshot) still counts.
         report.roundTrips = Saturating.add(report.roundTrips, 1)
+        let snapshot = try await source.openSnapshot()
         report.snapshotID = snapshot.id
         guard snapshot.shape == tree.shape else {
             throw ReconcileError.shapeMismatch(local: tree.shape, remote: snapshot.shape)
@@ -220,8 +256,9 @@ public actor Reconciler {
         let ordered = upserts.keys.sorted()
         let thisPass = Array(ordered.prefix(configuration.maxRecordsPerPass))
         for batch in thisPass.chunked(configuration.maxRecordsPerRequest) {
-            let payloads = try await source.payloads(for: batch, in: snapshot)
+            // Counted before sending, so a request that throws (an expired snapshot) still counts.
             report.roundTrips = Saturating.add(report.roundTrips, 1)
+            let payloads = try await source.payloads(for: batch, in: snapshot)
             guard payloads.count == batch.count, batch.allSatisfy({ payloads[$0] != nil }) else {
                 throw ReconcileError.protocolViolation(.payloadsDoNotMatchRequest)
             }
@@ -255,8 +292,9 @@ public actor Reconciler {
             let requested = frontier.flatMap { shape.children(of: $0) }
             var received: [NodePath: Digest] = [:]
             for chunk in requested.chunked(configuration.maxPathsPerRequest) {
-                let answer = try await source.nodeHashes(chunk, in: snapshot)
+                // Counted before sending, so a request that throws (an expired snapshot) still counts.
                 report.roundTrips = Saturating.add(report.roundTrips, 1)
+                let answer = try await source.nodeHashes(chunk, in: snapshot)
                 guard answer.count == chunk.count, chunk.allSatisfy({ answer[$0] != nil }) else {
                     throw ReconcileError.protocolViolation(.nodeHashesDoNotMatchRequest(level: level))
                 }
@@ -301,8 +339,9 @@ public actor Reconciler {
         let shape = tree.shape
         var listings: [Int: [RecordKey: Digest]] = [:]
         for chunk in buckets.keys.sorted().chunked(configuration.maxPathsPerRequest) {
-            let answer = try await source.bucketEntries(chunk, in: snapshot)
+            // Counted before sending, so a request that throws (an expired snapshot) still counts.
             report.roundTrips = Saturating.add(report.roundTrips, 1)
+            let answer = try await source.bucketEntries(chunk, in: snapshot)
             guard answer.count == chunk.count, chunk.allSatisfy({ answer[$0] != nil }) else {
                 throw ReconcileError.protocolViolation(.bucketListingDoesNotMatchRequest)
             }

@@ -136,6 +136,7 @@ final class MerkleTreeTests: XCTestCase {
         XCTAssertTrue(tree.remove(RecordKey("new")))
         XCTAssertEqual(tree.root, before)
         XCTAssertEqual(tree.count, 50)
+        XCTAssertEqual(tree, MerkleTree(shape: .standard, entries: entries(50)), "no empty bucket left behind")
     }
 
     func testRemovingAMissingKeyChangesNothing() {
@@ -208,6 +209,14 @@ final class MerkleTreeTests: XCTestCase {
         XCTAssertEqual(digest.hex.count, 64)
         XCTAssertTrue(digest.hex.hasPrefix("0aff"))
         XCTAssertEqual(digest.description, "0affffff")
+        let edge = try XCTUnwrap(Digest(bytes: [0x0f, 0x10] + [UInt8](repeating: 0, count: 30)))
+        XCTAssertTrue(edge.hex.hasPrefix("0f1000"), "0x0f is padded, 0x10 is not")
+    }
+
+    func testAllEntries() {
+        let all = entries(60)
+        XCTAssertEqual(MerkleTree(shape: .standard, entries: all).allEntries, all)
+        XCTAssertTrue(MerkleTree(shape: .standard).allEntries.isEmpty)
     }
 
     func testRecordKeyOrderIsBytewise() {
@@ -230,6 +239,7 @@ final class HelperTests: XCTestCase {
         XCTAssertEqual(Saturating.multiply(Int.max, -2), Int.min)
         XCTAssertEqual(Saturating.multiply(Int.min, -1), Int.max)
         XCTAssertEqual(Saturating.multiply(-3, 4), -12)
+        XCTAssertEqual(Saturating.multiply(Int.min, 2), Int.min)
     }
 
     func testChunked() {

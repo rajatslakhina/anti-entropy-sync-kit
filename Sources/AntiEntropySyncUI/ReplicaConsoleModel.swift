@@ -18,7 +18,8 @@ public final class ReplicaConsoleModel {
         case tamper
         /// Same change, but the server takes another write mid-pass: the pass starts over.
         case churn
-        /// Same change with a budget of 5 records per pass: two passes converge.
+        /// Same change with a budget of 5 records per pass: two budget passes leave 3 records,
+        /// and a Sync (the normal budget) finishes.
         case budget
 
         public var id: String { rawValue }
@@ -71,6 +72,7 @@ public final class ReplicaConsoleModel {
     private var source: FaultInjectingSource
     private var store: InMemoryReplicaStore
     private var differedBeforePass: Set<Int> = []
+    private var serverRevision = 1
 
     public init(
         corpus: SampleCorpus = SampleCorpus(),
@@ -117,6 +119,7 @@ public final class ReplicaConsoleModel {
         passes = []
         lastReport = nil
         lastError = nil
+        serverRevision = 1
         await refresh(markingDifferences: true)
 
         await performSync(budget: nil)
@@ -145,7 +148,9 @@ public final class ReplicaConsoleModel {
         guard !isBusy else { return }
         isBusy = true
         defer { isBusy = false }
-        await server.write(serverChange(revision: passes.count + 1))
+        // Each tap writes a new revision, so a second tap without a Sync still changes data.
+        serverRevision += 1
+        await server.write(serverChange(revision: serverRevision))
         await refresh(markingDifferences: true)
     }
 

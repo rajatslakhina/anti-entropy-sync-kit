@@ -74,11 +74,12 @@ final class ScenarioTests: XCTestCase {
         let report = try XCTUnwrap(model.lastReport)
         XCTAssertEqual(report.outcome, .converged)
         XCTAssertEqual(report.restarts, 1)
+        XCTAssertEqual(report.roundTrips, 8, "snapshot, the failed level-1 request, then 6 on the new snapshot")
         XCTAssertEqual(report.recordsFetched, 14, "13 from the change plus the write that arrived mid-pass")
         XCTAssertEqual(model.replicaRoot, model.serverRoot)
     }
 
-    func testBudgetTakesTwoPasses() async throws {
+    func testTwoBudgetPassesLeaveThreeAndSyncFinishes() async throws {
         let model = model()
         await model.run(.budget)
         XCTAssertEqual(model.passes.count, 3)
@@ -94,6 +95,9 @@ final class ScenarioTests: XCTestCase {
         await model.run(.firstSync)
         await model.changeServer()
         XCTAssertTrue(model.cells.contains(.differs))
+        let afterFirstTap = model.serverRoot
+        await model.changeServer()
+        XCTAssertNotEqual(model.serverRoot, afterFirstTap, "a second tap without a Sync still changes the server")
         await model.sync()
         XCTAssertEqual(model.lastReport?.outcome, .converged)
         XCTAssertFalse(model.cells.contains(.differs))
@@ -107,13 +111,36 @@ final class ScenarioTests: XCTestCase {
         XCTAssertNotEqual(corpus.payload(article: 3, chunk: 4, model: "embed-v1"), corpus.payload(article: 3, chunk: 4, model: "embed-v1", revision: 1))
         XCTAssertNotEqual(SampleCorpus(seed: 1).payloads(), SampleCorpus(seed: 2).payloads())
         XCTAssertEqual(corpus.recordCount, 4_000)
+    }
+
+    func testDifferentModelsGiveDifferentVectors() throws {
+        func vector(_ model: String) throws -> Substring {
+            let text = String(decoding: SampleCorpus().payload(article: 3, chunk: 4, model: model), as: UTF8.self)
+            let start = try XCTUnwrap(text.range(of: "vector="))
+            return text[start.upperBound...]
+        }
+        XCTAssertNotEqual(try vector("embed-v1"), try vector("embed-v2"), "same-length model names must still differ")
+        XCTAssertEqual(try vector("embed-v1"), try vector("embed-v1"))
+    }
+
+    func testCorpusSizeIsClamped() {
         XCTAssertEqual(SampleCorpus(articles: 0, chunksPerArticle: -3).recordCount, 1)
-        XCTAssertEqual(SampleCorpus(articles: Int.max, chunksPerArticle: 2).recordCount, Int.max)
+        XCTAssertEqual(SampleCorpus(articles: Int.max, chunksPerArticle: Int.max).recordCount, 10_000)
+        XCTAssertEqual(SampleCorpus(articles: 1_000, chunksPerArticle: 10).recordCount, 10_000)
+        XCTAssertEqual(SampleCorpus(articles: 1_001, chunksPerArticle: 11).articles, 1_000)
+        XCTAssertEqual(SampleCorpus(articles: 1_001, chunksPerArticle: 11).chunksPerArticle, 10)
     }
 
     func testCountFormatting() {
         XCTAssertEqual(ReplicaConsoleModel.count(4_000), "4,000")
         XCTAssertEqual(ReplicaConsoleModel.count(13), "13")
+    }
+
+    func testTotalBytesSaturates() {
+        let report = ReconcileReport(outcome: .converged, snapshotID: 1, roundTrips: 1, nodeHashesReceived: 0,
+                                     bucketsListed: 0, entriesReceived: 0, recordsFetched: 0, payloadBytes: Int.max,
+                                     metadataBytes: 1, recordsDeleted: 0, restarts: 0)
+        XCTAssertEqual(ReplicaConsoleModel.totalBytes(report), Int.max)
     }
 
     func testFormatBytes() {

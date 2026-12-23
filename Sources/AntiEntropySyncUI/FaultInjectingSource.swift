@@ -15,8 +15,6 @@ public actor FaultInjectingSource: ReplicaSource {
 
     private let server: InMemoryReplicaSource
     private var armed: [Fault] = []
-    /// Requests seen, by kind, for display.
-    public private(set) var requestCounts: [String: Int] = [:]
 
     public init(server: InMemoryReplicaSource) {
         self.server = server
@@ -27,12 +25,10 @@ public actor FaultInjectingSource: ReplicaSource {
     }
 
     public func openSnapshot() async throws -> SnapshotHandle {
-        requestCounts["snapshot", default: 0] += 1
         return await server.openSnapshot()
     }
 
     public func nodeHashes(_ paths: [NodePath], in snapshot: SnapshotHandle) async throws -> [NodePath: Digest] {
-        requestCounts["nodeHashes", default: 0] += 1
         if let index = armed.firstIndex(where: { if case .writeDuringNextDescent = $0 { true } else { false } }) {
             let fault = armed.remove(at: index)
             if case .writeDuringNextDescent(let changes) = fault {
@@ -43,12 +39,10 @@ public actor FaultInjectingSource: ReplicaSource {
     }
 
     public func bucketEntries(_ buckets: [Int], in snapshot: SnapshotHandle) async throws -> [Int: [RecordKey: Digest]] {
-        requestCounts["bucketEntries", default: 0] += 1
         return try await server.bucketEntries(buckets, in: snapshot)
     }
 
     public func payloads(for keys: [RecordKey], in snapshot: SnapshotHandle) async throws -> [RecordKey: Data] {
-        requestCounts["payloads", default: 0] += 1
         var answer = try await server.payloads(for: keys, in: snapshot)
         if let index = armed.firstIndex(of: .tamperNextPayload) {
             armed.remove(at: index)

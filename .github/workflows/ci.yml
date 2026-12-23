@@ -62,3 +62,32 @@ jobs:
         with:
           name: ios-logs
           path: ${{ runner.temp }}/*.log
+
+  xcode16:
+    name: Build and test with the oldest supported toolchain (macOS 15 runner, Xcode 16)
+    # The demo app's README says Xcode 16 or later, and its CI runs on macos-15, so the library
+    # must compile and pass there too, not only on the newest compiler.
+    needs: ios
+    runs-on: macos-15
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Toolchain
+        run: xcodebuild -version && swift --version
+      - name: Build and test
+        run: |
+          set -o pipefail
+          swift build -Xswiftc -warnings-as-errors 2>&1 | tee "$RUNNER_TEMP/xcode16-build.log"
+          swift test -Xswiftc -warnings-as-errors 2>&1 | tee "$RUNNER_TEMP/xcode16-test.log"
+      - name: Build both modules for iOS Simulator
+        run: |
+          set -o pipefail
+          xcodebuild build -scheme AntiEntropySync-Package -destination 'generic/platform=iOS Simulator' SWIFT_TREAT_WARNINGS_AS_ERRORS=YES 2>&1 | tee "$RUNNER_TEMP/xcode16-ios-build.log"
+      - name: Keep the logs
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: xcode16-logs
+          path: ${{ runner.temp }}/*.log
