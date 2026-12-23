@@ -160,18 +160,14 @@ public struct ReplicaConsoleView: View {
     }
 
     private var controls: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            HStack {
-                Button("Change server") { Task { await model.changeServer() } }
-                Button("Sync") { Task { await model.sync() } }
-                    .buttonStyle(.borderedProminent)
-            }
-            ScrollView(.horizontal, showsIndicators: false) {
-                HStack {
-                    ForEach(ReplicaConsoleModel.Scenario.allCases) { scenario in
-                        Button(scenario.title) { Task { await model.run(scenario) } }
-                            .buttonStyle(.bordered)
-                    }
+        HStack {
+            Button("Change server") { Task { await model.changeServer() } }
+            Button("Sync") { Task { await model.sync() } }
+                .buttonStyle(.borderedProminent)
+            Spacer()
+            Menu("Scenarios") {
+                ForEach(ReplicaConsoleModel.Scenario.allCases) { scenario in
+                    Button(scenario.title) { Task { await model.run(scenario) } }
                 }
             }
         }
