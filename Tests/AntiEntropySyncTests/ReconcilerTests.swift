@@ -196,6 +196,50 @@ final class ReconcilerTests: XCTestCase {
         XCTAssertEqual(stored, serverPayloads)
     }
 
+    func testTheBudgetCoversRestartsInThePayloadPhase() async throws {
+        let records = sampleRecords(100)
+        let configuration = ReconcilerConfiguration(maxRecordsPerRequest: 2, maxRecordsPerPass: 6)
+        let rig = try await rig(server: records, local: records, configuration: configuration)
+        var changes: [RecordKey: Data?] = [:]
+        for index in 0..<10 { changes[RecordKey("doc-\(index)")] = data("v2 \(index)") }
+        await rig.server.write(changes)
+        // The second payload request expires: 2 records were already applied.
+        await rig.source.expirePayloads(times: 1)
+        let report = try await rig.reconciler.reconcile()
+        XCTAssertEqual(report.restarts, 1)
+        XCTAssertEqual(report.recordsFetched, 6, "the budget holds across the restart")
+        XCTAssertEqual(report.outcome, .partial(remainingUpserts: 4))
+    }
+
+    func testOtherTreeShapesConverge() async throws {
+        for (bits, depth) in [(1, 1), (8, 2), (1, 16), (2, 3)] {
+            let shape = try TreeShape(fanoutBits: bits, depth: depth)
+            let records = sampleRecords(150)
+            let rig = try await rig(server: records, shape: shape)
+            let first = try await rig.reconciler.reconcile()
+            XCTAssertEqual(first.outcome, .converged, "\(shape)")
+            let change: [RecordKey: Data?] = [RecordKey("doc-7"): data("edited"), RecordKey("doc-8"): nil]
+            await rig.server.write(change)
+            let second = try await rig.reconciler.reconcile()
+            XCTAssertEqual(second.outcome, .converged, "\(shape)")
+            XCTAssertEqual(second.recordsFetched, 1, "\(shape)")
+            XCTAssertEqual(second.recordsDeleted, 1, "\(shape)")
+            let stored = await rig.store.payloads
+            let serverPayloads = await rig.server.currentPayloads
+            XCTAssertEqual(stored, serverPayloads, "\(shape)")
+        }
+    }
+
+    func testAnEmptyWriteIsNotANewSnapshot() async throws {
+        let server = InMemoryReplicaSource(payloads: sampleRecords(5), retainedSnapshots: 1)
+        let before = await server.openSnapshot()
+        await server.write([:])
+        let after = await server.openSnapshot()
+        XCTAssertEqual(before, after)
+        let hashes = try await server.nodeHashes([.root], in: before)
+        XCTAssertEqual(hashes.count, 1, "the pinned snapshot is still served")
+    }
+
     func testBudgetEqualToTheWorkConvergesInOnePass() async throws {
         let records = sampleRecords(100)
         let rig = try await rig(server: records, local: records, configuration: ReconcilerConfiguration(maxRecordsPerPass: 4))
@@ -320,9 +364,7 @@ final class ReconcilerTests: XCTestCase {
             _ = try await rig.reconciler.reconcile()
             XCTFail("expected integrityFailure")
         } catch {
-            guard case .integrityFailure = error as? ReconcileError else {
-                return XCTFail("expected integrityFailure, got \(error)")
-            }
+            XCTAssertEqual(error as? ReconcileError, .integrityFailure(RecordKey("doc-2")))
         }
         // Keys in byte order: doc-0, doc-1 (batch 1, applied), doc-2, doc-3 (batch 2, refused).
         let stored = await rig.store.payloads
@@ -662,8 +704,17 @@ final class ReconcilerTests: XCTestCase {
                                      metadataBytes: 8, recordsDeleted: 9, restarts: 10)
         XCTAssertEqual(report.outcome, .converged)
         XCTAssertEqual(report.snapshotID, 7)
+        XCTAssertEqual(report.roundTrips, 6)
+        XCTAssertEqual(report.nodeHashesReceived, 1)
+        XCTAssertEqual(report.bucketsListed, 2)
+        XCTAssertEqual(report.entriesReceived, 3)
+        XCTAssertEqual(report.recordsFetched, 4)
+        XCTAssertEqual(report.payloadBytes, 5)
+        XCTAssertEqual(report.metadataBytes, 8)
+        XCTAssertEqual(report.recordsDeleted, 9)
         XCTAssertEqual(report.restarts, 10)
         XCTAssertEqual(ReconcileReport().outcome, .alreadyInSync)
+        XCTAssertEqual(ReconcileReport().roundTrips, 0)
     }
 
     func testACallAfterAPassFinishesStartsANewPass() async throws {

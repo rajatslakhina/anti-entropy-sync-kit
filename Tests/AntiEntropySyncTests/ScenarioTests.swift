@@ -52,12 +52,12 @@ final class ScenarioTests: XCTestCase {
     func testTamperedPayloadIsRefused() async throws {
         let model = model()
         await model.run(.tamper)
-        guard case .integrityFailure = try XCTUnwrap(model.lastError) else {
-            return XCTFail("expected integrityFailure")
-        }
+        XCTAssertEqual(model.lastError, .integrityFailure(SampleCorpus.key(article: 7, chunk: 10)),
+                       "the key the README and the screenshot quote")
         XCTAssertNil(model.lastReport, "a refused pass shows no report, not the previous pass's")
         XCTAssertNotEqual(model.replicaRoot, model.serverRoot)
         XCTAssertEqual(model.cells.filter { $0 == .differs }.count, 13, "the README's screenshot caption")
+        XCTAssertEqual(model.cells.filter { $0 == .repaired }.count, 1, "the 2 deletes, applied before the refused batch")
         // The deletes were applied (they came from verified listings); no upsert was.
         XCTAssertEqual(model.replicaCount, 3_998)
         XCTAssertEqual(model.passes.last?.failed, true)
@@ -76,6 +76,8 @@ final class ScenarioTests: XCTestCase {
         XCTAssertEqual(report.restarts, 1)
         XCTAssertEqual(report.roundTrips, 8, "snapshot, the failed level-1 request, then 6 on the new snapshot")
         XCTAssertEqual(report.recordsFetched, 14, "13 from the change plus the write that arrived mid-pass")
+        XCTAssertEqual(report.recordsDeleted, 2)
+        XCTAssertEqual(model.cells.filter { $0 == .repaired }.count, 14)
         XCTAssertEqual(model.replicaRoot, model.serverRoot)
     }
 
@@ -85,7 +87,12 @@ final class ScenarioTests: XCTestCase {
         XCTAssertEqual(model.passes.count, 3)
         XCTAssertEqual(model.passes.dropFirst().first?.text.hasPrefix("Pass 2: partial, 8 left"), true)
         XCTAssertEqual(model.lastReport?.outcome, .partial(remainingUpserts: 3))
-        await model.sync(budget: 5)
+        XCTAssertEqual(model.lastReport?.roundTrips, 6)
+        XCTAssertEqual(model.lastReport?.recordsFetched, 5)
+        XCTAssertEqual(model.cells.filter { $0 == .differs }.count, 3, "the README's screenshot caption")
+        XCTAssertEqual(model.cells.filter { $0 == .repaired }.count, 11, "the README's screenshot caption")
+        // The Sync button: the app's normal budget.
+        await model.sync()
         XCTAssertEqual(model.lastReport?.outcome, .converged)
         XCTAssertEqual(model.replicaRoot, model.serverRoot)
     }
@@ -129,6 +136,25 @@ final class ScenarioTests: XCTestCase {
         XCTAssertEqual(SampleCorpus(articles: 1_000, chunksPerArticle: 10).recordCount, 10_000)
         XCTAssertEqual(SampleCorpus(articles: 1_001, chunksPerArticle: 11).articles, 1_000)
         XCTAssertEqual(SampleCorpus(articles: 1_001, chunksPerArticle: 11).chunksPerArticle, 10)
+        XCTAssertEqual(SampleCorpus(articles: 5, chunksPerArticle: 0).chunksPerArticle, 1)
+        XCTAssertEqual(SampleCorpus(articles: 0, chunksPerArticle: 5).articles, 1)
+    }
+
+    func testCallsWhileBusyDoNothing() async throws {
+        let model = model()
+        let running = Task { await model.run(.reembed) }
+        let busy = await finishes(within: 10) { @MainActor in
+            while !model.isBusy { await Task.yield() }
+        }
+        XCTAssertTrue(busy)
+        await model.sync()
+        await model.changeServer()
+        await model.run(.firstSync)
+        await running.value
+        XCTAssertEqual(model.currentScenario, .reembed, "run was ignored while busy")
+        XCTAssertEqual(model.passes.count, 2, "sync was ignored while busy")
+        XCTAssertEqual(model.serverCount, 4_001)
+        XCTAssertEqual(model.replicaRoot, model.serverRoot, "changeServer was ignored while busy")
     }
 
     func testCountFormatting() {
@@ -145,6 +171,8 @@ final class ScenarioTests: XCTestCase {
 
     func testFormatBytes() {
         XCTAssertEqual(ReplicaConsoleModel.formatBytes(999), "999 B")
+        XCTAssertEqual(ReplicaConsoleModel.formatBytes(999_949), "999.9 KB")
+        XCTAssertEqual(ReplicaConsoleModel.formatBytes(999_950), "1.0 MB")
         XCTAssertEqual(ReplicaConsoleModel.formatBytes(1_000), "1.0 KB")
         XCTAssertEqual(ReplicaConsoleModel.formatBytes(1_000_000), "1.0 MB")
     }

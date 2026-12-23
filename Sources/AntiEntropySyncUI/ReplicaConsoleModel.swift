@@ -254,7 +254,8 @@ public final class ReplicaConsoleModel {
 
     /// Bytes as "2.4 MB" / "12.3 KB" / "512 B".
     public static func formatBytes(_ bytes: Int) -> String {
-        if bytes >= 1_000_000 { return String(format: "%.1f MB", Double(bytes) / 1_000_000) }
+        // 999,950 bytes and up would round to "1000.0 KB", so they are shown in MB.
+        if bytes >= 999_950 { return String(format: "%.1f MB", Double(bytes) / 1_000_000) }
         if bytes >= 1_000 { return String(format: "%.1f KB", Double(bytes) / 1_000) }
         return "\(bytes) B"
     }

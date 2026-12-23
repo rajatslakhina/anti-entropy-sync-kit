@@ -64,6 +64,7 @@ actor ScriptedSource: ReplicaSource {
 
     let server: InMemoryReplicaSource
     private var expiriesLeft = 0
+    private var payloadExpiriesLeft = 0
     private var alwaysExpire = false
     private var nodeRewrite: NodeRewrite?
     private var bucketRewrite: BucketRewrite?
@@ -84,6 +85,7 @@ actor ScriptedSource: ReplicaSource {
     }
 
     func expireNodeHashes(times: Int) { expiriesLeft = times }
+    func expirePayloads(times: Int) { payloadExpiriesLeft = times }
     func expireForever() { alwaysExpire = true }
     func rewriteNodes(_ rewrite: @escaping NodeRewrite) { nodeRewrite = rewrite }
     func rewriteBuckets(_ rewrite: @escaping BucketRewrite) { bucketRewrite = rewrite }
@@ -113,6 +115,8 @@ actor ScriptedSource: ReplicaSource {
         if gateClosed {
             await withCheckedContinuation { gateWaiters.append($0) }
         }
+        // A cancelled pass stops here, so a test can tell whether cancellation reached it.
+        try Task.checkCancellation()
         let handle = await server.openSnapshot()
         guard let shape = reportedShape else { return handle }
         return SnapshotHandle(id: handle.id, root: handle.root, shape: shape, recordCount: handle.recordCount)
@@ -137,6 +141,10 @@ actor ScriptedSource: ReplicaSource {
 
     func payloads(for keys: [RecordKey], in snapshot: SnapshotHandle) async throws -> [RecordKey: Data] {
         payloadCalls += 1
+        if payloadExpiriesLeft > 0, payloadCalls > 1 {
+            payloadExpiriesLeft -= 1
+            throw ReplicaSourceError.snapshotExpired
+        }
         let answer = try await server.payloads(for: keys, in: snapshot)
         return payloadRewrite?(payloadCalls, answer) ?? answer
     }

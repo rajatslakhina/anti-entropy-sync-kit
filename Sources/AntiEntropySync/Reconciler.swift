@@ -1,15 +1,16 @@
 import Foundation
 
-/// Limits for one reconciliation pass. Every value is clamped in `init`, so no limit can be
-/// zero or negative.
+/// Limits for one reconciliation pass. Every value is clamped in `init`: no limit can be
+/// negative, and the request and record limits are at least 1.
 public struct ReconcilerConfiguration: Sendable, Equatable {
     /// Most node paths (or buckets) asked for in one request. At least 1.
     public let maxPathsPerRequest: Int
     /// Most payloads asked for in one request; also the size of each store batch (upserts and
     /// deletes alike). At least 1.
     public let maxRecordsPerRequest: Int
-    /// Most payloads one pass downloads. A pass that would need more stops at this many and
-    /// reports `.partial`; the next pass carries on. At least 1.
+    /// Most payloads one pass downloads, across all its attempts (restarts included). A pass
+    /// that would need more stops at this many and reports `.partial`; the next pass carries
+    /// on. At least 1.
     public let maxRecordsPerPass: Int
     /// How many times one pass may start over because its snapshot expired. At least 0.
     public let maxRestarts: Int
@@ -254,7 +255,9 @@ public actor Reconciler {
         }
 
         let ordered = upserts.keys.sorted()
-        let thisPass = Array(ordered.prefix(configuration.maxRecordsPerPass))
+        // The budget covers the whole pass: payloads an expired attempt already fetched count.
+        let allowance = max(0, configuration.maxRecordsPerPass - report.recordsFetched)
+        let thisPass = Array(ordered.prefix(allowance))
         for batch in thisPass.chunked(configuration.maxRecordsPerRequest) {
             // Counted before sending, so a request that throws (an expired snapshot) still counts.
             report.roundTrips = Saturating.add(report.roundTrips, 1)
@@ -306,10 +309,9 @@ public actor Reconciler {
             var next: [NodePath] = []
             for parent in frontier {
                 let children = shape.children(of: parent)
-                // Every child was checked present above.
+                // Every child was checked present above, so no child is dropped here.
                 let childHashes = children.compactMap { received[$0] }
-                guard childHashes.count == children.count,
-                      let parentHash = verified[parent],
+                guard let parentHash = verified[parent],
                       MerkleTree.internalHash(of: childHashes[...]) == parentHash
                 else {
                     throw ReconcileError.protocolViolation(.childrenDoNotMatchParent(parent))

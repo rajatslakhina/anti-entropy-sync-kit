@@ -4,7 +4,10 @@ import Foundation
 /// pass names the same snapshot, so the pass compares against one consistent tree even
 /// while the server keeps accepting writes.
 public struct SnapshotHandle: Hashable, Sendable {
-    /// Opaque to the replica; the server uses it to find the retained tree.
+    /// The server uses it to find the retained tree. It must strictly increase with every new
+    /// snapshot of a corpus, across server restarts, so that a `ReplicaSource` can refuse a
+    /// rollback by remembering the last id that converged. (The reconciler itself does not
+    /// compare ids.)
     public let id: UInt64
     /// The snapshot's root hash. The replica trusts this value (it must come over an
     /// authenticated channel from the origin) and checks every other response against it.
