@@ -95,6 +95,18 @@ actor ScriptedSource: ReplicaSource {
     private(set) var hashesReturned = 0
     private(set) var bucketsReturned = 0
     private(set) var entriesReturned = 0
+    /// The reconciler's metadata estimate for what this source returned: 32 bytes per hash,
+    /// key length + 32 per listed entry.
+    private(set) var metadataBytesReturned = 0
+    /// `hashesReturned` at the moment the first expiry was thrown.
+    private(set) var hashesReturnedAtExpiry: Int?
+    private var bucketExpiriesLeft = 0
+    private var bucketExpiryAfterCalls = 0
+
+    func expireBucketEntries(times: Int, afterCalls: Int) {
+        bucketExpiriesLeft = times
+        bucketExpiryAfterCalls = afterCalls
+    }
     /// Expires `times` payload requests, starting with the one after the first `afterCalls`.
     func expirePayloads(times: Int, afterCalls: Int = 1, before hook: (@Sendable () async -> Void)? = nil) {
         payloadExpiriesLeft = times
@@ -142,20 +154,29 @@ actor ScriptedSource: ReplicaSource {
         if alwaysExpire { throw ReplicaSourceError.snapshotExpired }
         if expiriesLeft > 0, nodeHashCalls > nodeExpiryAfterCalls {
             expiriesLeft -= 1
+            if hashesReturnedAtExpiry == nil { hashesReturnedAtExpiry = hashesReturned }
             throw ReplicaSourceError.snapshotExpired
         }
         let answer = try await server.nodeHashes(paths, in: snapshot)
         let final = nodeRewrite?(paths.first?.level ?? 0, answer) ?? answer
         hashesReturned += final.count
+        metadataBytesReturned += final.count * Digest.byteCount
         return final
     }
 
     func bucketEntries(_ buckets: [Int], in snapshot: SnapshotHandle) async throws -> [Int: [RecordKey: Digest]] {
         bucketCalls += 1
+        if bucketExpiriesLeft > 0, bucketCalls > bucketExpiryAfterCalls {
+            bucketExpiriesLeft -= 1
+            throw ReplicaSourceError.snapshotExpired
+        }
         let answer = try await server.bucketEntries(buckets, in: snapshot)
         let final = bucketRewrite?(answer) ?? answer
         bucketsReturned += final.count
         entriesReturned += final.values.reduce(0) { $0 + $1.count }
+        for entries in final.values {
+            for key in entries.keys { metadataBytesReturned += key.utf8.count + Digest.byteCount }
+        }
         return final
     }
 

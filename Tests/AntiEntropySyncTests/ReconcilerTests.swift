@@ -209,9 +209,31 @@ final class ReconcilerTests: XCTestCase {
         let buckets = await rig.source.bucketsReturned
         let entries = await rig.source.entriesReturned
         XCTAssertEqual(report.nodeHashesReceived, hashes, "includes the hashes of the expired attempt")
-        XCTAssertGreaterThan(hashes, 16 * (1 + 16 + 16), "the expired attempt did return hashes")
+        let atExpiry = await rig.source.hashesReturnedAtExpiry
+        XCTAssertEqual(atExpiry, 32, "the expired attempt received 16 level-1 hashes and one 16-path chunk")
         XCTAssertEqual(report.bucketsListed, buckets)
         XCTAssertEqual(report.entriesReceived, entries)
+        let metadata = await rig.source.metadataBytesReturned
+        XCTAssertEqual(report.metadataBytes, metadata)
+    }
+
+    func testCountsIncludeListingsReceivedBeforeARestart() async throws {
+        // About 95 differing buckets listed 16 per request; the second listing request expires
+        // after the first chunk's listings arrived.
+        let configuration = ReconcilerConfiguration(maxPathsPerRequest: 16)
+        let rig = try await rig(server: sampleRecords(100), configuration: configuration)
+        await rig.source.expireBucketEntries(times: 1, afterCalls: 1)
+        let report = try await rig.reconciler.reconcile()
+        XCTAssertEqual(report.restarts, 1)
+        XCTAssertEqual(report.outcome, .converged)
+        let buckets = await rig.source.bucketsReturned
+        let entries = await rig.source.entriesReturned
+        let metadata = await rig.source.metadataBytesReturned
+        let bucketCalls = await rig.source.bucketCalls
+        XCTAssertGreaterThan(bucketCalls, 3, "the listing took several requests in each attempt")
+        XCTAssertEqual(report.bucketsListed, buckets, "includes the first attempt's listings")
+        XCTAssertEqual(report.entriesReceived, entries)
+        XCTAssertEqual(report.metadataBytes, metadata)
     }
 
     func testTheBudgetCoversRestartsInThePayloadPhase() async throws {

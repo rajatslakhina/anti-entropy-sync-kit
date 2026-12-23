@@ -361,7 +361,7 @@ public actor Reconciler {
                 throw ReconcileError.protocolViolation(.bucketListingDoesNotMatchRequest)
             }
             // Counted per chunk as received, so listings received before a later chunk throws
-            // (or before a listing is refused) still count.
+            // `snapshotExpired` (and the pass restarts) still count.
             report.bucketsListed = Saturating.add(report.bucketsListed, answer.count)
             for entries in answer.values {
                 report.entriesReceived = Saturating.add(report.entriesReceived, entries.count)
