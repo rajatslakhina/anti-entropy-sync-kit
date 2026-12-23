@@ -1,0 +1,354 @@
+import Foundation
+
+/// Limits for one reconciliation pass. Every value is clamped in `init`, so no limit can be
+/// zero or negative.
+public struct ReconcilerConfiguration: Sendable, Equatable {
+    /// Most node paths (or buckets) asked for in one request. At least 1.
+    public let maxPathsPerRequest: Int
+    /// Most payloads asked for in one request; also the size of each store batch (upserts and
+    /// deletes alike). At least 1.
+    public let maxRecordsPerRequest: Int
+    /// Most payloads one pass downloads. A pass that would need more stops at this many and
+    /// reports `.partial`; the next pass carries on. At least 1.
+    public let maxRecordsPerPass: Int
+    /// How many times one pass may start over because its snapshot expired. At least 0.
+    public let maxRestarts: Int
+
+    public init(
+        maxPathsPerRequest: Int = 1_024,
+        maxRecordsPerRequest: Int = 64,
+        maxRecordsPerPass: Int = 2_000,
+        maxRestarts: Int = 3
+    ) {
+        self.maxPathsPerRequest = max(1, maxPathsPerRequest)
+        self.maxRecordsPerRequest = max(1, maxRecordsPerRequest)
+        self.maxRecordsPerPass = max(1, maxRecordsPerPass)
+        self.maxRestarts = max(0, maxRestarts)
+    }
+}
+
+/// How a pass ended.
+public enum ReconcileOutcome: Sendable, Equatable {
+    /// The roots already matched; nothing beyond the snapshot request was sent.
+    case alreadyInSync
+    /// Every difference was applied, so the local tree's root equals the snapshot's root.
+    case converged
+    /// The pass hit `maxRecordsPerPass`. Every delete and the first `maxRecordsPerPass` upserts
+    /// (in key byte order) were applied; `remainingUpserts` are left for the next pass. Deletes
+    /// cost no download, so the budget does not count them.
+    case partial(remainingUpserts: Int)
+}
+
+/// What one pass did and what it cost. Every count covers all attempts of the pass, restarts
+/// included, and saturates at `Int.max` instead of trapping.
+public struct ReconcileReport: Sendable, Equatable {
+    public internal(set) var outcome: ReconcileOutcome = .alreadyInSync
+    /// The snapshot the pass finished against.
+    public internal(set) var snapshotID: UInt64 = 0
+    /// Requests sent to the source, across restarts.
+    public internal(set) var roundTrips = 0
+    /// Node hashes received (all levels below the root).
+    public internal(set) var nodeHashesReceived = 0
+    /// Buckets whose entry listings were received.
+    public internal(set) var bucketsListed = 0
+    /// (key, digest) entries received in bucket listings.
+    public internal(set) var entriesReceived = 0
+    /// Payloads downloaded and applied.
+    public internal(set) var recordsFetched = 0
+    /// Bytes of the payloads downloaded and applied.
+    public internal(set) var payloadBytes = 0
+    /// Estimated bytes of tree metadata received: 32 per node hash, key length + 32 per entry.
+    /// An estimate of the information sent, not of any wire format.
+    public internal(set) var metadataBytes = 0
+    /// Local records deleted because the snapshot does not have them.
+    public internal(set) var recordsDeleted = 0
+    /// Times the pass started over because its snapshot expired.
+    public internal(set) var restarts = 0
+
+    public init() {}
+}
+
+/// A response that breaks the protocol. The pass stops and applies nothing further.
+public enum ProtocolViolation: Sendable, Equatable {
+    /// A node-hash response left out a requested path or added one that was not requested.
+    case nodeHashesDoNotMatchRequest(level: Int)
+    /// The children's hashes do not hash to their parent's hash.
+    case childrenDoNotMatchParent(NodePath)
+    /// A bucket listing left out a requested bucket or added one that was not requested.
+    case bucketListingDoesNotMatchRequest
+    /// A bucket's entries do not hash to the bucket hash.
+    case bucketDoesNotMatchHash(bucket: Int)
+    /// A listed key does not belong in the bucket it was listed under.
+    case keyInWrongBucket(RecordKey)
+    /// A payload response left out a requested key or added one that was not requested.
+    case payloadsDoNotMatchRequest
+}
+
+/// Why a pass failed.
+public enum ReconcileError: Error, Sendable, Equatable {
+    /// The server's tree shape is not the replica's.
+    case shapeMismatch(local: TreeShape, remote: TreeShape)
+    /// A response broke the protocol; nothing from it was applied.
+    case protocolViolation(ProtocolViolation)
+    /// A payload's SHA-256 is not the digest the verified tree lists for it. No record of that
+    /// batch was applied; earlier, verified batches stay applied.
+    case integrityFailure(RecordKey)
+    /// The snapshot expired more than `maxRestarts` times in one pass.
+    case snapshotChurn(restarts: Int)
+}
+
+/// Anti-entropy reconciliation of a local replica against a server snapshot.
+///
+/// One pass:
+/// 1. pin a snapshot and compare roots (1 request);
+/// 2. walk down one level at a time, asking only for the children of nodes that differ, and
+///    check each set of children against its parent (`depth` levels, batched);
+/// 3. list the differing buckets and check each listing against its bucket hash;
+/// 4. delete local keys the snapshot lacks, then download, verify and apply changed payloads
+///    in batches;
+///
+/// When the pass applies everything, the local tree equals the snapshot tree by construction:
+/// every bucket that differed was replaced by a listing verified against the root.
+///
+/// Requests per pass grow with the depth, not with the number of differences (as long as each
+/// level fits in one request); bytes grow with the number of differences.
+///
+/// Concurrency: one pass at a time per reconciler. A `reconcile()` call that arrives while a
+/// pass is running waits for that pass and gets its report. Cancelling a caller does not
+/// cancel the shared pass. The tree and the store are changed only inside the running pass.
+public actor Reconciler {
+    private let store: any ReplicaStore
+    private let source: any ReplicaSource
+    private let configuration: ReconcilerConfiguration
+    private var tree: MerkleTree
+    private var inFlight: (generation: UInt64, task: Task<ReconcileReport, Error>)?
+    private var nextGeneration: UInt64 = 0
+    /// Calls that joined a running pass instead of starting one (for tests).
+    private(set) var joinedCalls = 0
+
+    /// Opens a reconciler over `store`, building the tree from the store's digests.
+    public init(
+        store: any ReplicaStore,
+        source: any ReplicaSource,
+        shape: TreeShape = .standard,
+        configuration: ReconcilerConfiguration = ReconcilerConfiguration()
+    ) async throws {
+        self.store = store
+        self.source = source
+        self.configuration = configuration
+        tree = MerkleTree(shape: shape, entries: try await store.loadDigests())
+    }
+
+    /// The local tree's root.
+    public var localRoot: Digest { tree.root }
+    /// Number of local records.
+    public var localCount: Int { tree.count }
+    /// A copy of the local tree, for inspection and display.
+    public var localTree: MerkleTree { tree }
+
+    /// Runs one pass, or joins the pass already running.
+    public func reconcile() async throws -> ReconcileReport {
+        if let running = inFlight {
+            joinedCalls += 1
+            return try await running.task.value
+        }
+        nextGeneration &+= 1
+        let generation = nextGeneration
+        let task = Task { try await self.runPass() }
+        inFlight = (generation, task)
+        let result = await task.result
+        // Clear only our own entry; a newer pass may have started after this one finished.
+        if inFlight?.generation == generation { inFlight = nil }
+        return try result.get()
+    }
+
+    // MARK: - The pass
+
+    private func runPass() async throws -> ReconcileReport {
+        var report = ReconcileReport()
+        while true {
+            do {
+                try await attempt(&report)
+                return report
+            } catch ReplicaSourceError.snapshotExpired {
+                guard report.restarts < configuration.maxRestarts else {
+                    throw ReconcileError.snapshotChurn(restarts: report.restarts)
+                }
+                // Cannot overflow: restarts < maxRestarts <= Int.max here.
+                report.restarts += 1
+            }
+        }
+    }
+
+    private func attempt(_ report: inout ReconcileReport) async throws {
+        let snapshot = try await source.openSnapshot()
+        report.roundTrips = Saturating.add(report.roundTrips, 1)
+        report.snapshotID = snapshot.id
+        guard snapshot.shape == tree.shape else {
+            throw ReconcileError.shapeMismatch(local: tree.shape, remote: snapshot.shape)
+        }
+        guard snapshot.root != tree.root else {
+            report.outcome = .alreadyInSync
+            return
+        }
+
+        let differingBuckets = try await descend(snapshot, &report)
+        let listings = try await listBuckets(differingBuckets, snapshot, &report)
+
+        // Diff each differing bucket: the snapshot's entries win.
+        var upserts: [RecordKey: Digest] = [:]
+        var deletes: [RecordKey] = []
+        for (bucket, remote) in listings {
+            let local = tree.entries(inBucket: bucket)
+            for (key, digest) in remote where local[key] != digest {
+                upserts[key] = digest
+            }
+            for key in local.keys where remote[key] == nil {
+                deletes.append(key)
+            }
+        }
+
+        if !deletes.isEmpty {
+            deletes.sort()
+            for batch in deletes.chunked(configuration.maxRecordsPerRequest) {
+                try await store.apply(upserts: [:], deletes: batch)
+                for key in batch { tree.remove(key) }
+                report.recordsDeleted = Saturating.add(report.recordsDeleted, batch.count)
+            }
+        }
+
+        let ordered = upserts.keys.sorted()
+        let thisPass = Array(ordered.prefix(configuration.maxRecordsPerPass))
+        for batch in thisPass.chunked(configuration.maxRecordsPerRequest) {
+            let payloads = try await source.payloads(for: batch, in: snapshot)
+            report.roundTrips = Saturating.add(report.roundTrips, 1)
+            guard payloads.count == batch.count, batch.allSatisfy({ payloads[$0] != nil }) else {
+                throw ReconcileError.protocolViolation(.payloadsDoNotMatchRequest)
+            }
+            // Verify the whole batch before applying any of it.
+            for key in batch where Digest.of(payloads[key] ?? Data()) != upserts[key] {
+                throw ReconcileError.integrityFailure(key)
+            }
+            try await store.apply(upserts: payloads, deletes: [])
+            for key in batch {
+                // Both lookups succeed: `upserts` holds every key in `ordered`, and every key
+                // in `batch` was checked against `payloads` above.
+                guard let digest = upserts[key], let payload = payloads[key] else { continue }
+                tree.upsert(key, digest: digest)
+                report.payloadBytes = Saturating.add(report.payloadBytes, payload.count)
+            }
+            report.recordsFetched = Saturating.add(report.recordsFetched, batch.count)
+        }
+
+        let remaining = ordered.count - thisPass.count
+        report.outcome = remaining > 0 ? .partial(remainingUpserts: remaining) : .converged
+    }
+
+    /// Walks from the root to the buckets, keeping only nodes whose hash differs from the
+    /// local one. Each set of children is checked against its (already verified) parent.
+    /// Returns each differing bucket with its verified hash.
+    private func descend(_ snapshot: SnapshotHandle, _ report: inout ReconcileReport) async throws -> [Int: Digest] {
+        let shape = tree.shape
+        var verified: [NodePath: Digest] = [.root: snapshot.root]
+        var frontier: [NodePath] = [.root]
+        for level in 1...shape.depth {
+            let requested = frontier.flatMap { shape.children(of: $0) }
+            var received: [NodePath: Digest] = [:]
+            for chunk in requested.chunked(configuration.maxPathsPerRequest) {
+                let answer = try await source.nodeHashes(chunk, in: snapshot)
+                report.roundTrips = Saturating.add(report.roundTrips, 1)
+                guard answer.count == chunk.count, chunk.allSatisfy({ answer[$0] != nil }) else {
+                    throw ReconcileError.protocolViolation(.nodeHashesDoNotMatchRequest(level: level))
+                }
+                received.merge(answer) { _, new in new }
+            }
+            report.nodeHashesReceived = Saturating.add(report.nodeHashesReceived, received.count)
+            report.metadataBytes = Saturating.add(report.metadataBytes, Saturating.multiply(received.count, Digest.byteCount))
+
+            var next: [NodePath] = []
+            for parent in frontier {
+                let children = shape.children(of: parent)
+                // Every child was checked present above.
+                let childHashes = children.compactMap { received[$0] }
+                guard childHashes.count == children.count,
+                      let parentHash = verified[parent],
+                      MerkleTree.internalHash(of: childHashes[...]) == parentHash
+                else {
+                    throw ReconcileError.protocolViolation(.childrenDoNotMatchParent(parent))
+                }
+                for (child, hash) in zip(children, childHashes) {
+                    verified[child] = hash
+                    if tree.hash(at: child) != hash { next.append(child) }
+                }
+            }
+            frontier = next
+        }
+        // At level `depth` a node's index is its bucket number. Every frontier node was
+        // added to `verified` in the loop above.
+        var buckets: [Int: Digest] = [:]
+        for path in frontier {
+            if let hash = verified[path] { buckets[path.index] = hash }
+        }
+        return buckets
+    }
+
+    /// Lists `buckets` and checks each listing against its verified bucket hash.
+    private func listBuckets(
+        _ buckets: [Int: Digest],
+        _ snapshot: SnapshotHandle,
+        _ report: inout ReconcileReport
+    ) async throws -> [Int: [RecordKey: Digest]] {
+        let shape = tree.shape
+        var listings: [Int: [RecordKey: Digest]] = [:]
+        for chunk in buckets.keys.sorted().chunked(configuration.maxPathsPerRequest) {
+            let answer = try await source.bucketEntries(chunk, in: snapshot)
+            report.roundTrips = Saturating.add(report.roundTrips, 1)
+            guard answer.count == chunk.count, chunk.allSatisfy({ answer[$0] != nil }) else {
+                throw ReconcileError.protocolViolation(.bucketListingDoesNotMatchRequest)
+            }
+            listings.merge(answer) { _, new in new }
+        }
+        for (bucket, entries) in listings {
+            for key in entries.keys where shape.bucket(for: key) != bucket {
+                throw ReconcileError.protocolViolation(.keyInWrongBucket(key))
+            }
+            // The listing must hash to the bucket hash `descend` verified against the root.
+            guard let expected = buckets[bucket], MerkleTree.bucketHash(of: entries) == expected else {
+                throw ReconcileError.protocolViolation(.bucketDoesNotMatchHash(bucket: bucket))
+            }
+            report.entriesReceived = Saturating.add(report.entriesReceived, entries.count)
+            for key in entries.keys {
+                report.metadataBytes = Saturating.add(report.metadataBytes, Saturating.add(key.utf8.count, Digest.byteCount))
+            }
+        }
+        report.bucketsListed = Saturating.add(report.bucketsListed, listings.count)
+        return listings
+    }
+
+}
+
+// MARK: - Helpers
+
+/// Integer helpers that saturate instead of trapping on overflow.
+enum Saturating {
+    static func add(_ lhs: Int, _ rhs: Int) -> Int {
+        let (sum, overflow) = lhs.addingReportingOverflow(rhs)
+        return overflow ? (rhs > 0 ? Int.max : Int.min) : sum
+    }
+
+    static func multiply(_ lhs: Int, _ rhs: Int) -> Int {
+        let (product, overflow) = lhs.multipliedReportingOverflow(by: rhs)
+        guard overflow else { return product }
+        return (lhs < 0) == (rhs < 0) ? Int.max : Int.min
+    }
+}
+
+extension Array {
+    /// Consecutive slices of at most `size` elements. `size` below 1 is treated as 1.
+    func chunked(_ size: Int) -> [[Element]] {
+        let step = Swift.max(1, size)
+        return stride(from: 0, to: count, by: step).map { start in
+            Array(self[start..<Swift.min(start + step, count)])
+        }
+    }
+}
