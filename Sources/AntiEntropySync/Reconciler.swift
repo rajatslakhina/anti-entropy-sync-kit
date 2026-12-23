@@ -145,8 +145,9 @@ public enum ReconcileError: Error, Sendable, Equatable {
 ///
 /// Requests per pass: one for the snapshot, one per level while each level fits in
 /// `maxPathsPerRequest`, one per `maxPathsPerRequest` differing buckets, and one per
-/// `maxRecordsPerRequest` changed records. Bytes grow with the number of changes times the
-/// entries in each changed bucket.
+/// `maxRecordsPerRequest` changed records. Bytes grow with the number of changes times
+/// (fanout × depth node hashes of 32 bytes, plus the entries in each changed bucket), plus the
+/// changed payloads.
 ///
 /// Between passes, and after a partial, refused or restarted pass, the store can hold records
 /// from two snapshots. Each store batch is atomic; the pass as a whole is not.

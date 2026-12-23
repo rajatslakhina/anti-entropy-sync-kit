@@ -22,7 +22,7 @@ The usual ways to keep a replica fresh each break somewhere that matters on a ph
 | Download everything again | Cost grows with the corpus, not with what changed. The demo's 4,000 chunks are 2.3 MB every time. |
 | Server change log with a per-client cursor | The server keeps a log and tombstones for every delete, forever, or until it compacts them. A device that was offline past compaction has to start again from nothing, and the server has to answer "what changed since cursor N" per client. |
 | Client uploads every (key, digest) pair | Upload grows with the corpus, on the slowest link. |
-| **Merkle anti-entropy (this package)** | Requests grow with the tree's depth (while each level fits in one request) plus one per batch of changed records; bytes grow with the number of changes times the entries in each changed bucket. The server keeps no state per client: no cursor, no log, no tombstones. A delete is simply a key missing from a bucket listing. |
+| **Merkle anti-entropy (this package)** | Requests grow with the tree's depth (while each level fits in one request) plus one per batch of changed records; bytes grow with the number of changes times (fanout × depth node hashes of 32 bytes plus the entries in each changed bucket), plus the changed payloads. The server keeps no state per client: no cursor, no log, no tombstones. A delete is simply a key missing from a bucket listing. |
 
 The second reason is trust. Hashes and payloads can come from a CDN or a cache. Within a pass the replica trusts exactly one value, the snapshot's root hash (fetched from the origin over an authenticated channel), and checks everything else against it: each set of children against its parent, each bucket listing against its bucket hash, each payload against its listed SHA-256. As long as the root itself came from your origin (and SHA-256 holds), a bad cache edge cannot get a forged or corrupted chunk into the replica: the pass refuses it. That is integrity, not confidentiality: a cache can still read what passes through it (see Honest limits).
 
@@ -69,7 +69,7 @@ do {
 }
 ```
 
-Build and test it (macOS 14+, Xcode 16 or later):
+Build and test it (Xcode 16.4 or later; CI runs the tests on macOS 15 and macOS 26):
 
 ```sh
 git clone https://github.com/rajatslakhina/anti-entropy-sync-kit.git && cd anti-entropy-sync-kit
@@ -106,7 +106,7 @@ Add it to a package:
 | Server: `openSnapshot` | Pin the current state and return (id, root, shape, record count). Keep each snapshot readable for as long as a pass may take (minutes, not days); `InMemoryReplicaSource` keeps the last N. |
 | Server: `nodeHashes`, `bucketEntries`, `payloads` | Read-only lookups against that snapshot's tree and data. They can be served from a cache or CDN, because the replica checks every answer. |
 | Server: the tree | A `MerkleTree` (this package, or the same hashing in your server's language) updated on every write. Per write: SHA-256 of the payload and of the key, one bucket hash over that bucket's entries, and `depth` internal hashes. |
-| App: `ReplicaStore` | Durable payloads, `loadDigests()` at launch, and `apply(upserts:deletes:)` in one transaction (for example one SQLite transaction). |
+| App: `ReplicaStore` | Durable payloads, `loadDigests()` at launch returning digests of the bytes actually stored (recomputed, or written in the same transaction as each payload), and `apply(upserts:deletes:)` in one transaction (for example one SQLite transaction). |
 | App: `ReplicaSource` client | The four calls over your API, with timeouts, response-size caps, and a retry from the origin after `integrityFailure`. |
 
 ## Design decisions
@@ -137,7 +137,7 @@ Add it to a package:
 ## Honest limits
 
 - **One direction only.** The server is the source of truth; the replica follows it. There are no client writes, conflicts or merges.
-- **The root's authenticity and freshness are your transport's job.** The package checks everything against the root but does not sign it and keeps no record of the last snapshot applied. Fetch `openSnapshot` from your origin over TLS (with pinning if your threat model needs it). If you sign snapshots instead, sign (snapshot id, root, shape, expiry) together, and have your `ReplicaSource` persist the highest snapshot id it has ever accepted from `openSnapshot` and refuse any id at or below it (ids strictly increase per corpus, across server restarts; see `SnapshotHandle.id`): a signature over the root alone lets a cache replay an older, validly signed snapshot, and the replica would "converge" back to it.
+- **The root's authenticity and freshness are your transport's job.** The package checks everything against the root but does not sign it and keeps no record of the last snapshot applied. Fetch `openSnapshot` from your origin over TLS (with pinning if your threat model needs it). If you sign snapshots instead, sign (snapshot id, root, shape, expiry) together, and have your `ReplicaSource` persist the highest snapshot id it has accepted from `openSnapshot` together with that snapshot's root, refuse any lower id, and accept an equal id only with the same root (ids strictly increase per corpus across server restarts, and stay the same while the corpus does not change; see `SnapshotHandle.id`): a signature over the root alone lets a cache replay an older, validly signed snapshot, and the replica would "converge" back to it.
 - **The replica is only snapshot-consistent after `.converged`.** Between passes, and after a partial, refused or restarted pass, the store can hold records from two snapshots: deletes are applied before payloads are fetched, and upserts go in key order. For retrieval this matters: after a partial pass, some chunks of a re-embedded article can carry vectors from the new model and some from the old, and vectors from two models are not comparable. Query only after `.converged`, or key a document's chunks so they change together. Each store batch is atomic; the pass as a whole is not.
 - **A source that keeps serving one bad answer stops progress.** Payloads are fetched in key byte order and the walk always starts at the root, so if a cache edge keeps returning the same bad hash, listing or payload, every pass refuses it at the same point and no later key is ever fetched. The source is not told which answer failed: catch `ReconcileError.integrityFailure` or `.protocolViolation` in the app, switch your `ReplicaSource` to origin-only (cache-bypass) requests, and run another pass, as in the snippet above.
 - **Integrity, not confidentiality.** Anything served through a cache or CDN can be read by it: payload text and vectors, and which buckets and keys a device asks for. Encrypt payloads end to end, or keep private and per-user corpora on authenticated paths that are not shared.
@@ -146,7 +146,7 @@ Add it to a package:
 - **The untrusted path controls response sizes.** `maxRecordsPerPass` bounds how many payloads are fetched, not how big they are, and a bucket listing can be long. A bad edge can make the replica hash a lot before it refuses the answer; cap response sizes in your `ReplicaSource`.
 - **One reconciler per store.** Two reconcilers over the same store keep separate trees and would undo each other's view of it.
 - **No wire format or server ships.** `ReplicaSource` is a protocol; you write the network client and the server endpoints. `InMemoryReplicaSource` shows what the server must do, but it copies the whole corpus for every retained snapshot, which a real server would replace with persisted snapshots.
-- **Your store must apply batches atomically.** The reconciler updates its tree only after `apply` returns. A store that reports success for a write it dropped is not noticed by the running reconciler; a reconciler opened afterwards rebuilds its tree from what the store really holds and repairs the gap (tested).
+- **Your store must apply batches atomically.** The reconciler updates its tree only after `apply` returns. A store that reports success for a write it dropped is not noticed by the running reconciler; a reconciler opened afterwards rebuilds its tree from what the store really holds and repairs the gap (tested), provided `loadDigests()` returns digests of the bytes actually stored rather than a digest column written separately.
 - **Cancelling a caller does not cancel the pass.** The shared pass runs to completion (tested with a source that stops a cancelled pass), so a caller that joins it never receives a cancellation error caused by another caller. A caller that joins a running pass gets that pass's result, which does not include server writes made after its snapshot; call again for those.
 - **`metadataBytes` is an estimate** (32 bytes per hash, key length + 32 per listed entry), not a measurement of any wire format.
 - **SHA-256 collisions are assumed not to happen.**

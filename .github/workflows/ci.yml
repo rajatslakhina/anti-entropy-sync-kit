@@ -65,7 +65,7 @@ jobs:
 
   xcode16:
     name: Build and test with the oldest supported toolchain (macOS 15 runner, Xcode 16)
-    # The demo app's README says Xcode 16 or later, and its CI runs on macos-15, so the library
+    # Both READMEs say Xcode 16.4 or later, and the demo CI runs on macos-15, so the library
     # must compile and pass there too, not only on the newest compiler.
     needs: ios
     runs-on: macos-15
