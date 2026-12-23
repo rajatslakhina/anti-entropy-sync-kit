@@ -274,6 +274,19 @@ final class ReconcilerTests: XCTestCase {
         XCTAssertEqual(hashes.count, 1, "the pinned snapshot is still served")
     }
 
+    func testAWriteThatChangesNothingKeepsTheSnapshotID() async throws {
+        let records = sampleRecords(5)
+        let server = InMemoryReplicaSource(payloads: records, retainedSnapshots: 1)
+        let before = await server.openSnapshot()
+        let same: [RecordKey: Data?] = [RecordKey("doc-1"): records[RecordKey("doc-1")], RecordKey("absent"): nil]
+        await server.write(same)
+        let after = await server.openSnapshot()
+        XCTAssertEqual(after, before, "same bytes again and deleting an absent key change nothing")
+        await server.write([RecordKey("doc-1"): data("changed")])
+        let changed = await server.openSnapshot()
+        XCTAssertEqual(changed.id, before.id + 1)
+    }
+
     func testBudgetEqualToTheWorkConvergesInOnePass() async throws {
         let records = sampleRecords(100)
         let rig = try await rig(server: records, local: records, configuration: ReconcilerConfiguration(maxRecordsPerPass: 4))

@@ -35,9 +35,12 @@ public actor InMemoryReplicaSource: ReplicaSource {
         retained = [1: state]
     }
 
-    /// Applies one write batch as one new snapshot: a `Data` value upserts, `nil` deletes.
+    /// Applies one write batch as one new snapshot: a `Data` value upserts, `nil` deletes. A
+    /// batch that leaves the corpus unchanged (the same bytes again, or deleting an absent key)
+    /// is not a new snapshot, so the id stays the same, as `SnapshotHandle.id` requires.
     public func write(_ changes: [RecordKey: Data?]) {
         guard !changes.isEmpty else { return }
+        let before = current.tree.root
         for (key, value) in changes {
             if let value {
                 current.payloads[key] = value
@@ -47,6 +50,7 @@ public actor InMemoryReplicaSource: ReplicaSource {
                 current.tree.remove(key)
             }
         }
+        guard current.tree.root != before else { return }
         generation &+= 1
         retained[generation] = current
         // Drop the oldest snapshots beyond the retention limit.

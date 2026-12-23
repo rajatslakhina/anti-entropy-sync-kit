@@ -25,6 +25,8 @@ final class ScenarioTests: XCTestCase {
         XCTAssertEqual(report.roundTrips, 73)
         XCTAssertEqual(model.replicaRoot, model.serverRoot)
         XCTAssertFalse(model.cells.contains(.differs))
+        XCTAssertEqual(model.passes.count, 1, "first sync stops after one pass")
+        XCTAssertEqual(model.serverCount, 4_000, "and makes no server change")
     }
 
     func testReembedFetchesOnlyTheChangedChunks() async throws {
