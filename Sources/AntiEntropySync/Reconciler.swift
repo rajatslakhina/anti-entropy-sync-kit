@@ -30,13 +30,17 @@ public struct ReconcilerConfiguration: Sendable, Equatable {
 
 /// How a pass ended.
 public enum ReconcileOutcome: Sendable, Equatable {
-    /// The roots already matched; nothing beyond the snapshot request was sent.
+    /// The roots already matched and the pass changed nothing.
     case alreadyInSync
-    /// Every difference was applied, so the local tree's root equals the snapshot's root.
+    /// The local tree's root now equals the snapshot's root. Also reported when an earlier
+    /// attempt of the same pass (before a restart) applied changes and the final attempt then
+    /// found the roots equal.
     case converged
-    /// The pass hit `maxRecordsPerPass`. Every delete and the first `maxRecordsPerPass` upserts
-    /// (in key byte order) were applied; `remainingUpserts` are left for the next pass. Deletes
-    /// cost no download, so the budget does not count them.
+    /// The pass hit `maxRecordsPerPass` (counted across its attempts). In the final attempt,
+    /// every delete and the upserts that still fit the budget (in key byte order) were applied;
+    /// `remainingUpserts` are left for the next pass. Deletes cost no download, so the budget
+    /// does not count them. Only payload downloads are bounded: the walk and the listings of a
+    /// pass still cover the whole outstanding difference.
     case partial(remainingUpserts: Int)
 }
 
@@ -225,7 +229,10 @@ public actor Reconciler {
             throw ReconcileError.shapeMismatch(local: tree.shape, remote: snapshot.shape)
         }
         guard snapshot.root != tree.root else {
-            report.outcome = .alreadyInSync
+            // Equal roots after an earlier attempt already applied changes still mean this pass
+            // brought the replica in line, so it reports `.converged`.
+            let changedEarlier = report.recordsFetched > 0 || report.recordsDeleted > 0
+            report.outcome = changedEarlier ? .converged : .alreadyInSync
             return
         }
 
@@ -256,6 +263,8 @@ public actor Reconciler {
 
         let ordered = upserts.keys.sorted()
         // The budget covers the whole pass: payloads an expired attempt already fetched count.
+        // `max(0, …)` never changes the value (recordsFetched never exceeds the budget), but it
+        // keeps `prefix` from trapping if that invariant is ever broken.
         let allowance = max(0, configuration.maxRecordsPerPass - report.recordsFetched)
         let thisPass = Array(ordered.prefix(allowance))
         for batch in thisPass.chunked(configuration.maxRecordsPerRequest) {

@@ -211,6 +211,23 @@ final class ReconcilerTests: XCTestCase {
         XCTAssertEqual(report.outcome, .partial(remainingUpserts: 4))
     }
 
+    func testAPassThatChangedThingsBeforeARestartReportsConverged() async throws {
+        let records = sampleRecords(50)
+        let rig = try await rig(server: records, local: records, configuration: ReconcilerConfiguration(maxRecordsPerRequest: 2))
+        var changes: [RecordKey: Data?] = [:]
+        for index in 0..<4 { changes[RecordKey("doc-\(index)")] = data("v2 \(index)") }
+        await rig.server.write(changes)
+        // The second payload request expires, and meanwhile the server reverts doc-2 and doc-3,
+        // so after the restart the server equals what the replica already holds.
+        let server = rig.server
+        let revert: [RecordKey: Data?] = [RecordKey("doc-2"): records[RecordKey("doc-2")], RecordKey("doc-3"): records[RecordKey("doc-3")]]
+        await rig.source.expirePayloads(times: 1) { await server.write(revert) }
+        let report = try await rig.reconciler.reconcile()
+        XCTAssertEqual(report.restarts, 1)
+        XCTAssertEqual(report.recordsFetched, 2)
+        XCTAssertEqual(report.outcome, .converged, "not .alreadyInSync: this pass applied doc-0 and doc-1")
+    }
+
     func testOtherTreeShapesConverge() async throws {
         for (bits, depth) in [(1, 1), (8, 2), (1, 16), (2, 3)] {
             let shape = try TreeShape(fanoutBits: bits, depth: depth)

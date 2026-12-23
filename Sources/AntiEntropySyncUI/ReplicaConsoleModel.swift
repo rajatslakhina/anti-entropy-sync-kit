@@ -203,7 +203,8 @@ public final class ReplicaConsoleModel {
             let (sum, overflow) = total.addingReportingOverflow(data.count)
             return overflow ? Int.max : sum
         }
-        let level = max(0, shape.depth - 1)
+        // A TreeShape's depth is at least 1, so this level is never negative.
+        let level = shape.depth - 1
         let width = shape.nodeCount(atLevel: level)
         var differing: Set<Int> = []
         for index in 0..<width {

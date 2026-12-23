@@ -41,6 +41,11 @@ final class ScenarioTests: XCTestCase {
         XCTAssertEqual(report.payloadBytes, 7_485)
         XCTAssertEqual(report.metadataBytes, 13_688)
         XCTAssertEqual(report.nodeHashesReceived, 384)
+        XCTAssertEqual(report.bucketsListed, 15)
+        XCTAssertEqual(report.entriesReceived, 25)
+        XCTAssertEqual(model.serverRoot?.description, "4823ee25", "the root the screenshot shows")
+        XCTAssertEqual(model.passes.map(\.text), ["Pass 1: converged · 73 requests · 4,000 fetched",
+                                                 "Pass 2: converged · 6 requests · 13 fetched · 2 deleted"])
         XCTAssertEqual(ReplicaConsoleModel.formatBytes(ReplicaConsoleModel.totalBytes(report)), "21.2 KB")
         XCTAssertEqual(model.serverPayloadBytes, 2_279_222)
         XCTAssertEqual(ReplicaConsoleModel.formatBytes(model.serverPayloadBytes), "2.3 MB")
@@ -60,6 +65,8 @@ final class ScenarioTests: XCTestCase {
         XCTAssertEqual(model.cells.filter { $0 == .repaired }.count, 1, "the 2 deletes, applied before the refused batch")
         // The deletes were applied (they came from verified listings); no upsert was.
         XCTAssertEqual(model.replicaCount, 3_998)
+        XCTAssertEqual(model.replicaRoot?.description, "e7656613")
+        XCTAssertEqual(model.serverRoot?.description, "4823ee25")
         XCTAssertEqual(model.passes.last?.failed, true)
         // A clean pass afterwards converges.
         await model.sync()
@@ -78,6 +85,12 @@ final class ScenarioTests: XCTestCase {
         XCTAssertEqual(report.recordsFetched, 14, "13 from the change plus the write that arrived mid-pass")
         XCTAssertEqual(report.recordsDeleted, 2)
         XCTAssertEqual(model.cells.filter { $0 == .repaired }.count, 14)
+        XCTAssertEqual(report.nodeHashesReceived, 400)
+        XCTAssertEqual(report.bucketsListed, 16)
+        XCTAssertEqual(report.entriesReceived, 27)
+        XCTAssertEqual(ReplicaConsoleModel.formatBytes(ReplicaConsoleModel.totalBytes(report)), "22.4 KB")
+        XCTAssertEqual(model.serverRoot?.description, "f39604c5")
+        XCTAssertEqual(model.passes.last?.text, "Pass 2: converged · 8 requests · 14 fetched · 2 deleted · 1 restart")
         XCTAssertEqual(model.replicaRoot, model.serverRoot)
     }
 
@@ -89,6 +102,13 @@ final class ScenarioTests: XCTestCase {
         XCTAssertEqual(model.lastReport?.outcome, .partial(remainingUpserts: 3))
         XCTAssertEqual(model.lastReport?.roundTrips, 6)
         XCTAssertEqual(model.lastReport?.recordsFetched, 5)
+        XCTAssertEqual(model.lastReport?.nodeHashesReceived, 272)
+        XCTAssertEqual(model.lastReport?.bucketsListed, 8)
+        XCTAssertEqual(model.lastReport?.entriesReceived, 15)
+        XCTAssertEqual(model.lastReport.map { ReplicaConsoleModel.formatBytes(ReplicaConsoleModel.totalBytes($0)) }, "12.4 KB")
+        XCTAssertEqual(model.lastReport?.metadataBytes, 9_544, "most of a partial pass's bytes are the walk, not the budget")
+        XCTAssertEqual(model.replicaRoot?.description, "f2b1c1dd")
+        XCTAssertEqual(model.passes.last?.text, "Pass 3: partial, 3 left · 6 requests · 5 fetched")
         XCTAssertEqual(model.cells.filter { $0 == .differs }.count, 3, "the README's screenshot caption")
         XCTAssertEqual(model.cells.filter { $0 == .repaired }.count, 11, "the README's screenshot caption")
         // The Sync button: the app's normal budget.

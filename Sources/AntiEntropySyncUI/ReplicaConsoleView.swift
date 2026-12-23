@@ -69,7 +69,7 @@ public struct ReplicaConsoleView: View {
         let repaired = model.cells.filter { $0 == .repaired }.count
         let columns = Array(repeating: GridItem(.flexible(), spacing: 2), count: 16)
         return VStack(alignment: .leading, spacing: 6) {
-            Text("Subtrees at level \(max(0, model.shape.depth - 1)) (\(ReplicaConsoleModel.count(model.cells.count)) nodes)")
+            Text("Subtrees at level \(model.shape.depth - 1) (\(ReplicaConsoleModel.count(model.cells.count)) nodes)")
                 .font(.subheadline.weight(.semibold))
             if model.cells.isEmpty {
                 Text("No tree yet").font(.caption).foregroundStyle(.secondary)

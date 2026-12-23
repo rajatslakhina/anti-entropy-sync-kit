@@ -65,6 +65,7 @@ actor ScriptedSource: ReplicaSource {
     let server: InMemoryReplicaSource
     private var expiriesLeft = 0
     private var payloadExpiriesLeft = 0
+    private var beforePayloadExpiry: (@Sendable () async -> Void)?
     private var alwaysExpire = false
     private var nodeRewrite: NodeRewrite?
     private var bucketRewrite: BucketRewrite?
@@ -85,7 +86,10 @@ actor ScriptedSource: ReplicaSource {
     }
 
     func expireNodeHashes(times: Int) { expiriesLeft = times }
-    func expirePayloads(times: Int) { payloadExpiriesLeft = times }
+    func expirePayloads(times: Int, before hook: (@Sendable () async -> Void)? = nil) {
+        payloadExpiriesLeft = times
+        beforePayloadExpiry = hook
+    }
     func expireForever() { alwaysExpire = true }
     func rewriteNodes(_ rewrite: @escaping NodeRewrite) { nodeRewrite = rewrite }
     func rewriteBuckets(_ rewrite: @escaping BucketRewrite) { bucketRewrite = rewrite }
@@ -143,6 +147,7 @@ actor ScriptedSource: ReplicaSource {
         payloadCalls += 1
         if payloadExpiriesLeft > 0, payloadCalls > 1 {
             payloadExpiriesLeft -= 1
+            await beforePayloadExpiry?()
             throw ReplicaSourceError.snapshotExpired
         }
         let answer = try await server.payloads(for: keys, in: snapshot)

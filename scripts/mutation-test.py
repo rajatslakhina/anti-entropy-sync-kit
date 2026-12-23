@@ -1,6 +1,9 @@
 #!/usr/bin/env python3
 """Flip-and-delete mutation check for AntiEntropySync.
 
+Not mutated, because no input can tell the mutant apart (equivalent): the `max(0, …)` around the
+per-pass allowance in Reconciler.swift (recordsFetched never exceeds maxRecordsPerPass).
+
 Each mutant replaces one exact snippet in one source file, runs `swift test`, and restores the
 file. A mutant is killed when the build or any test fails. The script first checks that every
 pattern occurs exactly once (exit 1 otherwise), and exits 1 if any mutant survives or times
@@ -87,6 +90,11 @@ MUTANTS = [
     (UI + "ReplicaConsoleModel.swift", "    public func sync(budget: Int? = nil) async {\n        guard !isBusy else { return }\n", "    public func sync(budget: Int? = nil) async {\n", "sync ignored while busy"),
     (UI + "ReplicaConsoleModel.swift", "if bytes >= 999_950 {", "if bytes > 999_950 {", "MB boundary"),
     (UI + "ReplicaConsoleModel.swift", "if bytes >= 1_000 {", "if bytes > 1_000 {", "KB boundary"),
+    (CORE + "Reconciler.swift", "report.outcome = changedEarlier ? .converged : .alreadyInSync", "report.outcome = .alreadyInSync", "converged after a restart"),
+    (CORE + "Reconciler.swift", "let step = Swift.max(1, size)", "let step = size", "chunk size clamp"),
+    (UI + "ReplicaConsoleModel.swift", "if report.recordsDeleted > 0 {", "if report.recordsDeleted >= 0 {", "deleted text"),
+    (UI + "ReplicaConsoleModel.swift", "if report.restarts > 0 {", "if report.restarts >= 0 {", "restart text"),
+    (UI + "ReplicaConsoleModel.swift", "report.restarts == 1 ? \"\" : \"s\"", "report.restarts != 1 ? \"\" : \"s\"", "restart plural"),
     (CORE + "InMemory.swift", "retained.keys.sorted().suffix(retainedSnapshots)", "retained.keys.sorted().suffix(retainedSnapshots + 1)", "snapshot retention"),
     (CORE + "InMemory.swift", "guard let state = retained[snapshot.id], state.tree.root == snapshot.root else {", "guard let state = retained[snapshot.id] ?? Optional(current) else {", "expired snapshots refused"),
 ]

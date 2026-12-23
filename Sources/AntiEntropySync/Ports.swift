@@ -6,8 +6,8 @@ import Foundation
 public struct SnapshotHandle: Hashable, Sendable {
     /// The server uses it to find the retained tree. It must strictly increase with every new
     /// snapshot of a corpus, across server restarts, so that a `ReplicaSource` can refuse a
-    /// rollback by remembering the last id that converged. (The reconciler itself does not
-    /// compare ids.)
+    /// rollback: persist the highest id it has ever accepted from `openSnapshot` and refuse any
+    /// id at or below it. (The reconciler itself does not compare ids.)
     public let id: UInt64
     /// The snapshot's root hash. The replica trusts this value (it must come over an
     /// authenticated channel from the origin) and checks every other response against it.
