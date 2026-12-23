@@ -228,6 +228,23 @@ final class ReconcilerTests: XCTestCase {
         XCTAssertEqual(report.outcome, .converged, "not .alreadyInSync: this pass applied doc-0 and doc-1")
     }
 
+    func testAPassThatOnlyDeletedBeforeARestartReportsConverged() async throws {
+        let records = sampleRecords(50)
+        let rig = try await rig(server: records, local: records)
+        let change: [RecordKey: Data?] = [RecordKey("doc-0"): nil, RecordKey("doc-1"): data("v2 1")]
+        await rig.server.write(change)
+        // The deletes land, then the first payload request expires while the server reverts
+        // doc-1, so after the restart the roots are equal and nothing was fetched.
+        let server = rig.server
+        let revert: [RecordKey: Data?] = [RecordKey("doc-1"): records[RecordKey("doc-1")]]
+        await rig.source.expirePayloads(times: 1, afterCalls: 0) { await server.write(revert) }
+        let report = try await rig.reconciler.reconcile()
+        XCTAssertEqual(report.restarts, 1)
+        XCTAssertEqual(report.recordsDeleted, 1)
+        XCTAssertEqual(report.recordsFetched, 0)
+        XCTAssertEqual(report.outcome, .converged, "not .alreadyInSync: this pass deleted doc-0")
+    }
+
     func testOtherTreeShapesConverge() async throws {
         for (bits, depth) in [(1, 1), (8, 2), (1, 16), (2, 3)] {
             let shape = try TreeShape(fanoutBits: bits, depth: depth)

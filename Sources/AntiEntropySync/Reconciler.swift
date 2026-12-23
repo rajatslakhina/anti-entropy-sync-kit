@@ -193,12 +193,14 @@ public actor Reconciler {
             return try await running.value
         }
         // Unstructured on purpose: cancelling this caller must not cancel the shared pass.
-        let task = Task { try await self.runPass() }
+        // The task clears `inFlight` itself, on the actor, as the pass ends, so a call that
+        // arrives after that starts a new pass instead of receiving a finished one.
+        let task = Task {
+            defer { self.inFlight = nil }
+            return try await self.runPass()
+        }
         inFlight = task
         let result = await task.result
-        // Only the caller that started the pass clears it; every other caller joins it while
-        // it is set, so no other pass can have started in between.
-        inFlight = nil
         return try result.get()
     }
 

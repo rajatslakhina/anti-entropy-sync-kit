@@ -38,7 +38,8 @@ public final class ReplicaConsoleModel {
     /// How one level-(depth − 1) node compares between server and replica.
     public enum CellState: Sendable, Equatable {
         case inSync
-        /// Differed before the last pass and matches now.
+        /// Differed when the server last changed (scenario start, a server write or Change
+        /// server) and matches now. Not necessarily repaired by the last pass alone.
         case repaired
         /// Differs now.
         case differs

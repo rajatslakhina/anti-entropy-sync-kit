@@ -85,7 +85,7 @@ public struct ReplicaConsoleView: View {
                 .frame(maxWidth: 240)
                 .frame(maxWidth: .infinity)
                 .accessibilityElement(children: .ignore)
-                .accessibilityLabel("\(differs) subtrees differ, \(repaired) repaired by the last pass")
+                .accessibilityLabel("\(differs) subtrees differ, \(repaired) repaired since the server last changed")
             }
             HStack(spacing: 12) {
                 legend(.orange, "differs (\(differs))")
